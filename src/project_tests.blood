@@ -1,0 +1,8 @@
+namespace scip_blood.project
+
+test "a manifest field is the package's own, not a dependency's" {
+    let text = "/// Doc\nPackage {\n  deps: [Dep { name: \"proto\" }]\n  name: \"shop\"\n  version: \"0.1.0\"\n}"
+    assert manifest_field(text, "name") == "shop"
+    assert manifest_field(text, "version") == "0.1.0"
+    assert manifest_field(text, "license") == ""
+}

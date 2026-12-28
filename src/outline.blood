@@ -1,0 +1,552 @@
+/// The declarations of one file: every item with its name span, documentation, signature and
+/// members.
+///
+/// `blood lsp` stops at top-level items, so the fields, variants, operations, parameters and type
+/// parameters inside them come from here. Names and types are kept as written; `scip_blood.names`
+/// resolves them.
+namespace scip_blood.outline
+
+@derive(Copy, Eq)
+pub enum ItemKind {
+    Fn
+    Const
+    Struct
+    Enum
+    /// `type Name = T where rule`
+    Refined
+    Trait
+    Service
+    Layer
+    Bundle
+    Impl
+    Test
+}
+
+pub struct Generic {
+    pub name: str
+    pub tok: u64
+    /// The traits it must implement.
+    pub bounds: Vec<scip_blood.types.Ty> = []
+}
+
+pub struct Param {
+    pub name: str
+    pub tok: u64
+    pub ty: scip_blood.types.Ty
+}
+
+/// A struct field, or a payload slot of a variant. A positional slot has no name and no token.
+pub struct Field {
+    pub name: str
+    pub tok: Option<u64>
+    pub ty: scip_blood.types.Ty
+    pub doc: str = ""
+    /// First and last token, documentation excluded.
+    pub first: u64
+    pub last: u64
+}
+
+pub struct Variant {
+    pub name: str
+    pub tok: u64
+    pub fields: Vec<Field> = []
+    pub doc: str = ""
+    pub first: u64
+    pub last: u64
+}
+
+pub struct Item {
+    pub kind: ItemKind
+    /// The namespace in effect where the item is written.
+    pub ns: str
+    /// The name as declared, dots included. Empty for an `impl`.
+    pub label: str
+    /// First and last token of the declared name; for an `impl`, of its header.
+    pub name_first: u64
+    pub name_last: u64
+    pub first: u64
+    pub last: u64
+    /// The token after the header: a body's `{`, an `=`, or the token past the item.
+    pub head_end: u64
+    pub doc: str = ""
+    pub private: bool = false
+    pub prelude: bool = false
+    pub generics: Vec<Generic> = []
+    pub params: Vec<Param> = []
+    /// A function's result, a constant's type, or the type a refinement narrows.
+    pub ty: scip_blood.types.Ty = scip_blood.types.unknown()
+    /// What a function may fail with.
+    pub fails: Vec<scip_blood.types.Ty> = []
+    /// The trait an `impl` implements, or the services a layer serves.
+    pub implements: Vec<scip_blood.types.Ty> = []
+    /// The type an `impl` is for.
+    pub target: scip_blood.types.Ty = scip_blood.types.unknown()
+    pub fields: Vec<Field> = []
+    pub variants: Vec<Variant> = []
+    /// The functions and constants inside a trait, service, layer or `impl`.
+    pub ops: Vec<Item> = []
+}
+
+/// A `namespace` declaration's path.
+pub struct NamespaceDecl {
+    pub path: str
+    pub doc: str = ""
+    pub first: u64
+    pub last: u64
+}
+
+pub struct Outline {
+    pub items: Vec<Item> = []
+    pub namespaces: Vec<NamespaceDecl> = []
+}
+
+/// Attributes and visibility ahead of a declaration.
+@derive(Copy)
+priv struct Lead {
+    priv next: u64
+    priv private: bool = false
+    priv prelude: bool = false
+}
+
+pub fn read(t: scip_blood.lex.Tokens) -> Outline from {} {
+    let out = Outline {}
+    let ns = ""
+    let i: u64 = 0
+    while i < t.items.len() {
+        if t.is_word(i, "namespace") && t.is_ident(i + 1) {
+            let last = path_end(t, i + 1)
+            ns = path_text(t, i + 1, last)
+            out.namespaces.push(NamespaceDecl { path: ns.clone(), doc: doc_above(t, i), first: i + 1, last })
+            i = last + 1
+            continue
+        }
+        match read_item(t, i, t.items.len(), ns) {
+            .Some(item) => {
+                i = item.last + 1
+                out.items.push(item.clone())
+            }
+            .None => i += 1
+        }
+    }
+    out
+}
+
+/// The last token of the dotted name that starts at `i`.
+pub fn path_end(t: scip_blood.lex.Tokens, i: u64) -> u64 {
+    let p = i
+    while t.is_punct(p + 1, scip_blood.lex.DOT) && t.is_ident(p + 2) { p += 2 }
+    p
+}
+
+/// The dotted name from token `first` to `last`, without `r#` or spaces.
+pub fn path_text(t: scip_blood.lex.Tokens, first: u64, last: u64) -> str from {} {
+    let out = t.name(first)
+    let i = first + 2
+    while i <= last {
+        out.push(".")
+        out.push(t.name(i))
+        i += 2
+    }
+    out
+}
+
+/// The `///` lines directly above token `i`, joined, with the common leading space removed.
+pub fn doc_above(t: scip_blood.lex.Tokens, i: u64) -> str from {} {
+    let lo: u64 = 0
+    let hi = t.docs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if t.docs[mid].before < i { lo = mid + 1 } else { hi = mid }
+    }
+    let lines: Vec<str> = []
+    while lo < t.docs.len() && t.docs[lo].before == i {
+        let line: str = t.text[t.docs[lo].lo..t.docs[lo].hi]
+        lines.push(if line.starts_with(" ") { line[1..line.len()].clone() } else { line.clone() })
+        lo += 1
+    }
+    std.text.join(lines, "\n").trim()
+}
+
+priv fn read_lead(t: scip_blood.lex.Tokens, at: u64) -> Lead from {} {
+    let out = Lead { next: at }
+    loop {
+        let i = out.next
+        if t.is_punct(i, scip_blood.lex.AT) {
+            if !t.is_ident(i + 1) {
+                // `@#hash`, a store pin.
+                out.next = i + 3
+                continue
+            }
+            if t.is_word(i + 1, "prelude") { out.prelude = true }
+            let last = path_end(t, i + 1)
+            out.next = if t.is_punct(last + 1, scip_blood.lex.LPAREN) { t.after(last + 1) } else { last + 1 }
+        } else if t.is_word(i, "pub") || t.is_word(i, "priv") {
+            if t.is_word(i, "priv") { out.private = true }
+            out.next = i + 1
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn item_kind(word: str) -> Option<ItemKind> {
+    match word {
+        "fn" => .Some(.Fn)
+        "const" => .Some(.Const)
+        "struct" => .Some(.Struct)
+        "enum" => .Some(.Enum)
+        "type" => .Some(.Refined)
+        "trait" => .Some(.Trait)
+        "service" => .Some(.Service)
+        "layer" => .Some(.Layer)
+        "bundle" => .Some(.Bundle)
+        "impl" => .Some(.Impl)
+        "test" | "prop" => .Some(.Test)
+        _ => .None
+    }
+}
+
+/// Whether token `i` can begin a declaration or a member, which ends a bodiless one before it.
+priv fn starts_item(t: scip_blood.lex.Tokens, i: u64) -> bool {
+    if t.is_punct(i, scip_blood.lex.AT) || t.is_punct(i, scip_blood.lex.DOTS) { return true }
+    if !t.is_ident(i) { return false }
+    let w: view str = t.at(i)
+    item_kind(w) is .Some || w == "pub" || w == "priv" || w == "linear" || w == "shareable" || w == "extern"
+        || w == "namespace" || w == "let" || w == "defer" || w == "errdefer"
+}
+
+/// The declaration at token `at`, or `None` when none starts there.
+priv fn read_item(t: scip_blood.lex.Tokens, at: u64, end: u64, ns: str) -> Option<Item> from {} {
+    let lead = read_lead(t, at)
+    let i = lead.next
+    while t.is_word(i, "linear") || t.is_word(i, "shareable") || t.is_word(i, "extern") { i += 1 }
+    if !t.is_ident(i) { return .None }
+    let kind = item_kind(t.at(i)) ?? return .None
+    let it = Item {
+        kind, ns: ns.clone(), label: "", name_first: i, name_last: i, first: at, last: i, head_end: i + 1,
+        doc: doc_above(t, at), private: lead.private, prelude: lead.prelude,
+    }
+    i += 1
+    if kind is .Impl {
+        read_impl(t, i, end, mut it)
+        return .Some(it)
+    }
+    if kind is .Test {
+        if !(i < end && t.items[i].kind is .StrOpen) { return .None }
+        let close = t.items[i].mate ?? return .None
+        it.name_first = i
+        it.name_last = close
+        it.label = t.text[t.items[i].hi..t.items[close].lo].clone()
+        i = close + 1
+    } else {
+        if !t.is_ident(i) { return .None }
+        it.name_first = i
+        it.name_last = path_end(t, i)
+        it.label = path_text(t, i, it.name_last)
+        i = it.name_last + 1
+        i = read_generics(t, i, mut it.generics)
+    }
+    match kind {
+        .Fn | .Test => {
+            if t.is_punct(i, scip_blood.lex.LPAREN) {
+                read_params(t, i, mut it.params)
+                i = t.after(i)
+            }
+            it.ty = scip_blood.types.Ty { head: .Tuple }
+            if t.is_punct(i, scip_blood.lex.ARROW) {
+                let p = scip_blood.types.parse(t, i + 1)
+                it.ty = p.ty.clone()
+                i = p.next
+            }
+            finish_fn(t, i, end, mut it)
+        }
+        .Const => {
+            if t.is_punct(i, scip_blood.lex.COLON) {
+                let p = scip_blood.types.parse(t, i + 1)
+                it.ty = p.ty.clone()
+                i = p.next
+            }
+            it.head_end = i
+            it.last = value_end(t, i, end)
+        }
+        .Refined => {
+            it.head_end = i
+            if t.is_punct(i, scip_blood.lex.EQ) { it.ty = scip_blood.types.parse(t, i + 1).ty }
+            it.last = value_end(t, i, end)
+        }
+        .Bundle => {
+            it.head_end = i
+            it.last = value_end(t, i, end)
+        }
+        .Struct | .Enum | .Trait | .Service | .Layer => read_body_item(t, i, end, mut it)
+        .Impl => ()
+    }
+    .Some(it)
+}
+
+priv fn read_generics(t: scip_blood.lex.Tokens, at: u64, mut out: Vec<Generic>) -> u64 {
+    if !t.is_punct(at, scip_blood.lex.LT) { return at }
+    let i = at + 1
+    while i < t.items.len() && !t.is_punct(i, scip_blood.lex.GT) {
+        if !t.is_ident(i) {
+            i += 1
+            continue
+        }
+        let g = Generic { name: t.name(i), tok: i }
+        i += 1
+        if t.is_punct(i, scip_blood.lex.COLON) {
+            i += 1
+            // Bounds are types joined by `+`; their own `<..>` is stepped over by the type reader.
+            while i < t.items.len() && !t.is_punct(i, scip_blood.lex.COMMA) && !t.is_punct(i, scip_blood.lex.GT) {
+                let p = scip_blood.types.parse(t, i)
+                if !p.ty.is_unknown() { g.bounds.push(p.ty.clone()) }
+                i = std.num.max(p.next, i + 1)
+            }
+        }
+        out.push(g)
+    }
+    i + 1
+}
+
+/// Reads `(mode name: T = default, ..)`, whose `(` is token `open`.
+pub fn read_params(t: scip_blood.lex.Tokens, open: u64, mut out: Vec<Param>) {
+    let close = t.items[open].mate ?? return
+    let i = open + 1
+    while i < close {
+        i = read_lead(t, i).next
+        while (t.is_word(i, "mut") || t.is_word(i, "move") || t.is_word(i, "view")) && t.is_ident(i + 1) { i += 1 }
+        if t.is_ident(i) && t.is_punct(i + 1, scip_blood.lex.COLON) {
+            let p = scip_blood.types.parse(t, i + 2)
+            out.push(Param { name: t.name(i), tok: i, ty: p.ty.clone() })
+            i = p.next
+        }
+        while i < close && !t.is_punct(i, scip_blood.lex.COMMA) { i = t.after(i) }
+        i += 1
+    }
+}
+
+/// Whether an operator before token `i` makes it a value, as `from` is in `requires n <= len - from {`.
+priv fn is_operand(t: scip_blood.lex.Tokens, i: u64) -> bool {
+    if i == 0 || !(t.items[i - 1].kind is .Punct) { return false }
+    let c = t.items[i - 1].code
+    c != scip_blood.lex.RPAREN && c != scip_blood.lex.RBRACKET && c != scip_blood.lex.RBRACE && c != scip_blood.lex.GT
+}
+
+/// Steps over a function's clauses to its body, and sets where the header and the item end.
+priv fn finish_fn(t: scip_blood.lex.Tokens, at: u64, end: u64, mut it: Item) {
+    let i = at
+    while i < end {
+        if t.is_word(i, "fails") { read_fails(t, i + 1, mut it.fails) }
+        if t.is_punct(i + 1, scip_blood.lex.LBRACE) && !is_operand(t, i)
+            && (t.is_word(i, "needs") || t.is_word(i, "fails") || t.is_word(i, "from") || t.is_word(i, "ensures") || t.is_word(i, "provide")) {
+            i = t.after(i + 1)
+        } else if t.is_punct(i, scip_blood.lex.LBRACE) {
+            it.head_end = i
+            it.last = std.num.min(t.after(i), end) - 1
+            return
+        } else if t.is_punct(i, scip_blood.lex.SEMI) {
+            it.head_end = i
+            it.last = i
+            return
+        } else if t.is_punct(i, scip_blood.lex.EQ) {
+            it.head_end = i
+            it.last = value_end(t, i, end)
+            return
+        } else if t.items[i].nl && starts_item(t, i) || t.is_punct(i, scip_blood.lex.RBRACE) {
+            break
+        } else {
+            i = t.after(i)
+        }
+    }
+    i = std.num.min(i, end)
+    it.head_end = i
+    it.last = i - 1
+}
+
+/// `{ A, B }` or one path after `fails`.
+priv fn read_fails(t: scip_blood.lex.Tokens, at: u64, mut out: Vec<scip_blood.types.Ty>) {
+    if !t.is_punct(at, scip_blood.lex.LBRACE) {
+        out.push(scip_blood.types.parse(t, at).ty.clone())
+        return
+    }
+    let close = t.items[at].mate ?? return
+    let i = at + 1
+    while i < close {
+        if t.is_ident(i) {
+            let p = scip_blood.types.parse(t, i)
+            out.push(p.ty.clone())
+            i = std.num.max(p.next, i + 1)
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// The last token of `= value` that starts at `at`. The value ends at a `;`, or at a line that
+/// begins another declaration or closes the enclosing body.
+priv fn value_end(t: scip_blood.lex.Tokens, at: u64, end: u64) -> u64 {
+    let i = at
+    while i < end {
+        if t.is_punct(i, scip_blood.lex.SEMI) { return i }
+        if t.is_punct(i, scip_blood.lex.RBRACE) { return i - 1 }
+        if i > at + 1 && t.items[i].nl && starts_item(t, i) { return i - 1 }
+        i = t.after(i)
+    }
+    end - 1
+}
+
+priv fn read_body_item(t: scip_blood.lex.Tokens, at: u64, end: u64, mut it: Item) {
+    let i = at
+    if t.is_punct(i, scip_blood.lex.LPAREN) {
+        read_params(t, i, mut it.params)
+        i = t.after(i)
+    }
+    if it.kind is .Layer {
+        if t.is_punct(i, scip_blood.lex.EQ) {
+            it.head_end = i
+            it.last = value_end(t, i, end)
+            return
+        }
+        i += 1
+        loop {
+            let p = scip_blood.types.parse(t, i)
+            it.implements.push(p.ty.clone())
+            i = p.next
+            if !t.is_punct(i, scip_blood.lex.COMMA) { break }
+            i += 1
+        }
+    }
+    while i < end && !t.is_punct(i, scip_blood.lex.LBRACE) {
+        if t.is_word(i, "needs") || t.is_word(i, "fails") { i = t.after(i + 1) } else { i += 1 }
+    }
+    it.head_end = i
+    it.last = std.num.min(t.after(i), end) - 1
+    if i >= end { return }
+    let close = t.items[i].mate ?? return
+    match it.kind {
+        .Struct => read_fields(t, i, close, mut it.fields)
+        .Enum => read_variants(t, i, close, mut it.variants)
+        _ => read_ops(t, i, close, it.ns, mut it.ops)
+    }
+}
+
+priv fn read_impl(t: scip_blood.lex.Tokens, at: u64, end: u64, mut it: Item) {
+    let i = read_generics(t, at, mut it.generics)
+    let of = scip_blood.types.parse(t, i)
+    it.implements.push(of.ty.clone())
+    i = of.next
+    if t.is_word(i, "for") {
+        let target = scip_blood.types.parse(t, i + 1)
+        it.target = target.ty.clone()
+        i = target.next
+    }
+    it.name_last = i - 1
+    it.head_end = i
+    it.last = if t.is_punct(i, scip_blood.lex.LBRACE) { std.num.min(t.after(i), end) - 1 } else { i - 1 }
+    if t.is_punct(i, scip_blood.lex.LBRACE) && t.items[i].mate is .Some(close) {
+        read_ops(t, i, close, it.ns, mut it.ops)
+    }
+}
+
+priv fn read_ops(t: scip_blood.lex.Tokens, open: u64, close: u64, ns: str, mut out: Vec<Item>) {
+    let i = open + 1
+    while i < close {
+        match read_item(t, i, close, ns) {
+            .Some(op) => {
+                i = op.last + 1
+                out.push(op.clone())
+            }
+            .None => i = t.after(i)
+        }
+    }
+}
+
+/// Where the member that starts at `at` ends: its last token before a comma, or before a line that
+/// starts another member.
+priv fn member_end(t: scip_blood.lex.Tokens, at: u64, close: u64) -> u64 {
+    let i = at
+    while i < close && !t.is_punct(i, scip_blood.lex.COMMA) {
+        if i > at && t.items[i].nl {
+            let next = read_lead(t, i).next
+            if next > i || (t.is_ident(i) && t.is_punct(i + 1, scip_blood.lex.COLON)) { break }
+        }
+        i = t.after(i)
+    }
+    i - 1
+}
+
+priv fn read_fields(t: scip_blood.lex.Tokens, open: u64, close: u64, mut out: Vec<Field>) {
+    let i = open + 1
+    while i < close {
+        let at = read_lead(t, i).next
+        if !t.is_ident(at) || !t.is_punct(at + 1, scip_blood.lex.COLON) {
+            i = t.after(i)
+            continue
+        }
+        let ty = scip_blood.types.parse(t, at + 2)
+        let last = std.num.max(member_end(t, at, close), ty.next - 1)
+        out.push(Field { name: t.name(at), tok: .Some(at), ty: ty.ty.clone(), doc: doc_above(t, i), first: i, last })
+        i = last + 1
+    }
+}
+
+priv fn read_variants(t: scip_blood.lex.Tokens, open: u64, close: u64, mut out: Vec<Variant>) {
+    let i = open + 1
+    while i < close {
+        let at = read_lead(t, i).next
+        if !t.is_ident(at) {
+            i = t.after(i)
+            continue
+        }
+        let v = Variant { name: t.name(at), tok: at, doc: doc_above(t, i), first: i, last: at }
+        let body = at + 1
+        if body < close && t.items[body].mate is .Some(end) {
+            if t.is_punct(body, scip_blood.lex.LBRACE) {
+                read_fields(t, body, end, mut v.fields)
+                v.last = end
+            } else if t.is_punct(body, scip_blood.lex.LPAREN) {
+                let p = body + 1
+                while p < end {
+                    let ty = scip_blood.types.parse(t, p)
+                    let last = std.num.max(ty.next, p + 1) - 1
+                    v.fields.push(Field { name: "", tok: .None, ty: ty.ty.clone(), first: p, last })
+                    p = last + 1
+                    while p < end && !t.is_punct(p, scip_blood.lex.COMMA) { p = t.after(p) }
+                    p += 1
+                }
+                v.last = end
+            }
+        }
+        i = v.last + 1
+        if t.is_punct(i, scip_blood.lex.EQ) { i = member_end(t, i, close) + 1 }
+        out.push(v)
+    }
+}
+
+/// The header as written, without attributes, on as many lines as the author used.
+pub fn signature(t: scip_blood.lex.Tokens, it: Item) -> str from {} {
+    let first = read_lead_attrs(t, it.first)
+    let last = match it.kind {
+        .Const | .Refined | .Bundle => it.last
+        _ => it.head_end - 1
+    }
+    if first >= t.items.len() || last < first { return "" }
+    let hi = t.items[last].hi
+    let text: str = t.text[t.items[first].lo..hi]
+    if it.kind is .Const && (text.contains("\n") || text.len() > 200) {
+        return t.text[t.items[first].lo..t.items[it.head_end - 1].hi].clone()
+    }
+    text.trim()
+}
+
+/// The first token after the attributes at `at`, where visibility or the keyword stands.
+priv fn read_lead_attrs(t: scip_blood.lex.Tokens, at: u64) -> u64 {
+    let i = at
+    while t.is_punct(i, scip_blood.lex.AT) {
+        if !t.is_ident(i + 1) { return i }
+        let last = path_end(t, i + 1)
+        i = if t.is_punct(last + 1, scip_blood.lex.LPAREN) { t.after(last + 1) } else { last + 1 }
+    }
+    i
+}

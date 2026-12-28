@@ -1,0 +1,706 @@
+== cart.blood
+  namespace shop.cart
+//          ^^^^ reference shop shop/
+//               ^^^^ definition shop shop/cart/
+
+  /// A line item.
+  pub struct Line {
+//           ^^^^ definition shop shop/cart/Line#
+      pub sku: str
+//        ^^^ definition shop shop/cart/Line#sku.
+      pub qty: u64 = 1
+//        ^^^ definition shop shop/cart/Line#qty.
+  }
+
+  /// Order status.
+  @derive(Copy, Eq)
+//        ^^^^ reference std std/Copy#
+//              ^^ reference std std/Eq#
+  pub enum Status {
+//         ^^^^^^ definition shop shop/cart/Status#
+      Open
+//    ^^^^ definition shop shop/cart/Status#Open#
+      Paid { at: u64 }
+//    ^^^^ definition shop shop/cart/Status#Paid#
+//           ^^ definition shop shop/cart/Status#Paid#at.
+      Held(u64)
+//    ^^^^ definition shop shop/cart/Status#Held#
+  }
+
+  /// The most lines a cart holds.
+  pub const MAX_LINES: u64 = 100
+//          ^^^^^^^^^ definition shop shop/cart/MAX_LINES.
+
+  /// Too many lines.
+  pub struct TooMany { pub n: u64 }
+//           ^^^^^^^ definition shop shop/cart/TooMany#
+//                         ^ definition shop shop/cart/TooMany#n.
+
+  /// Adds two numbers.
+  pub fn add(a: u64, b: u64) -> u64 { a + b }
+//       ^^^ definition shop shop/cart/add().
+//           ^ definition shop shop/cart/add().(a)
+//                   ^ definition shop shop/cart/add().(b)
+//                                    ^ reference shop shop/cart/add().(a)
+//                                        ^ reference shop shop/cart/add().(b)
+
+  /// The line's total price.
+  pub fn Line.total(l: Line, price: u64) -> u64 { l.qty * price }
+//       ^^^^ reference shop shop/cart/Line#
+//            ^^^^^ definition shop shop/cart/Line#total().
+//                  ^ definition shop shop/cart/Line#total().(l)
+//                     ^^^^ reference shop shop/cart/Line#
+//                           ^^^^^ definition shop shop/cart/Line#total().(price)
+//                                                ^ reference shop shop/cart/Line#total().(l)
+//                                                  ^^^ reference shop shop/cart/Line#qty.
+//                                                        ^^^^^ reference shop shop/cart/Line#total().(price)
+
+  pub fn Line.new(sku: str) -> Line { Line { sku: sku.clone(), qty: 2 } }
+//       ^^^^ reference shop shop/cart/Line#
+//            ^^^ definition shop shop/cart/Line#new().
+//                ^^^ definition shop shop/cart/Line#new().(sku)
+//                             ^^^^ reference shop shop/cart/Line#
+//                                    ^^^^ reference shop shop/cart/Line#
+//                                           ^^^ reference shop shop/cart/Line#sku.
+//                                                ^^^ reference shop shop/cart/Line#new().(sku)
+//                                                             ^^^ reference shop shop/cart/Line#qty.
+
+  pub trait Priced {
+//          ^^^^^^ definition shop shop/cart/Priced#
+      fn price(x: Self) -> u64;
+//       ^^^^^ definition shop shop/cart/Priced#price().
+//             ^ definition shop shop/cart/Priced#price().(x)
+//                ^^^^ reference shop shop/cart/Priced#
+  }
+
+  impl Priced for Line {
+//     ^^^^^^ reference shop shop/cart/Priced#
+//                ^^^^ reference shop shop/cart/Line#
+      fn price(x: Line) -> u64 { x.qty * 3 }
+//       ^^^^^ definition shop shop/cart/impl#[Line][Priced]price().
+//             ^ definition shop shop/cart/impl#[Line][Priced]price().(x)
+//                ^^^^ reference shop shop/cart/Line#
+//                               ^ reference shop shop/cart/impl#[Line][Priced]price().(x)
+//                                 ^^^ reference shop shop/cart/Line#qty.
+  }
+
+  pub service Greeter default Greeter.Plain { fn greet(name: str) -> str; }
+//            ^^^^^^^ definition shop shop/cart/Greeter#
+//                            ^^^^^^^ reference shop shop/cart/Greeter#
+//                                    ^^^^^ reference shop shop/cart/Greeter#Plain#
+//                                               ^^^^^ definition shop shop/cart/Greeter#greet().
+//                                                     ^^^^ definition shop shop/cart/Greeter#greet().(name)
+  pub layer Greeter.Plain: Greeter { fn greet(name: str) -> str { "hi $name" } }
+//          ^^^^^^^ reference shop shop/cart/Greeter#
+//                  ^^^^^ definition shop shop/cart/Greeter#Plain#
+//                         ^^^^^^^ reference shop shop/cart/Greeter#
+//                                      ^^^^^ definition shop shop/cart/Greeter#Plain#greet().
+//                                            ^^^^ definition shop shop/cart/Greeter#Plain#greet().(name)
+//                                                                     ^^^^ reference shop shop/cart/Greeter#Plain#greet().(name)
+
+  pub type Percent = u64 where self <= 100
+//         ^^^^^^^ definition shop shop/cart/Percent#
+
+  /// Checks a count.
+  pub fn checked(n: u64) -> u64 fails { TooMany } {
+//       ^^^^^^^ definition shop shop/cart/checked().
+//               ^ definition shop shop/cart/checked().(n)
+//                                      ^^^^^^^ reference shop shop/cart/TooMany#
+      if n > MAX_LINES { fail TooMany { n } } else { n }
+//       ^ reference shop shop/cart/checked().(n)
+//           ^^^^^^^^^ reference shop shop/cart/MAX_LINES.
+//                            ^^^^^^^ reference shop shop/cart/TooMany#
+//                                      ^ reference shop shop/cart/TooMany#n.
+//                                      ^ reference shop shop/cart/checked().(n)
+//                                                   ^ reference shop shop/cart/checked().(n)
+  }
+
+  pub fn largest<T: std.Ord>(xs: [T], fallback: T) -> bool {
+//       ^^^^^^^ definition shop shop/cart/largest().
+//               ^ definition shop shop/cart/largest().[T]
+//                  ^^^ reference std std/
+//                      ^^^ reference std std/Ord#
+//                           ^^ definition shop shop/cart/largest().(xs)
+//                                ^ reference shop shop/cart/largest().[T]
+//                                    ^^^^^^^^ definition shop shop/cart/largest().(fallback)
+//                                              ^ reference shop shop/cart/largest().[T]
+      for x in xs {
+//        ^ definition local 0
+//             ^^ reference shop shop/cart/largest().(xs)
+          if x > fallback { return true }
+//           ^ reference local 0
+//               ^^^^^^^^ reference shop shop/cart/largest().(fallback)
+      }
+      false
+  }
+
+shop shop/cart/
+    Namespace shop.cart
+shop shop/cart/Line#
+    Struct Line: pub struct Line
+    implements shop shop/cart/Priced#
+    > A line item.
+shop shop/cart/Line#sku.
+    Field sku: pub sku: str
+shop shop/cart/Line#qty.
+    Field qty: pub qty: u64 = 1
+shop shop/cart/Status#
+    Enum Status: pub enum Status
+    > Order status.
+shop shop/cart/Status#Open#
+    EnumMember Open: Open
+shop shop/cart/Status#Paid#
+    EnumMember Paid: Paid { at: u64 }
+shop shop/cart/Status#Paid#at.
+    Field at: at: u64
+shop shop/cart/Status#Held#
+    EnumMember Held: Held(u64)
+shop shop/cart/MAX_LINES.
+    Constant MAX_LINES: pub const MAX_LINES: u64 = 100
+    > The most lines a cart holds.
+shop shop/cart/TooMany#
+    Struct TooMany: pub struct TooMany
+    > Too many lines.
+shop shop/cart/TooMany#n.
+    Field n: pub n: u64
+shop shop/cart/add().
+    Function add: pub fn add(a: u64, b: u64) -> u64
+    > Adds two numbers.
+shop shop/cart/add().(a)
+    Parameter a: a: u64
+shop shop/cart/add().(b)
+    Parameter b: b: u64
+shop shop/cart/Line#total().
+    Method total: pub fn Line.total(l: Line, price: u64) -> u64
+    > The line's total price.
+shop shop/cart/Line#total().(l)
+    Parameter l: l: shop.cart.Line
+    typed as shop shop/cart/Line#
+shop shop/cart/Line#total().(price)
+    Parameter price: price: u64
+shop shop/cart/Line#new().
+    Method new: pub fn Line.new(sku: str) -> Line
+shop shop/cart/Line#new().(sku)
+    Parameter sku: sku: str
+shop shop/cart/Priced#
+    Trait Priced: pub trait Priced
+shop shop/cart/Priced#price().
+    TraitMethod price: fn price(x: Self) -> u64
+shop shop/cart/Priced#price().(x)
+    Parameter x: x: Self
+shop shop/cart/impl#[Line][Priced]price().
+    Method price: fn price(x: Line) -> u64
+    implements shop shop/cart/Priced#price().
+shop shop/cart/impl#[Line][Priced]price().(x)
+    Parameter x: x: shop.cart.Line
+    typed as shop shop/cart/Line#
+shop shop/cart/Greeter#
+    Interface Greeter: pub service Greeter default Greeter.Plain
+shop shop/cart/Greeter#greet().
+    AbstractMethod greet: fn greet(name: str) -> str
+shop shop/cart/Greeter#greet().(name)
+    Parameter name: name: str
+shop shop/cart/Greeter#Plain#
+    Class Plain: pub layer Greeter.Plain: Greeter
+    implements shop shop/cart/Greeter#
+shop shop/cart/Greeter#Plain#greet().
+    Method greet: fn greet(name: str) -> str
+    implements shop shop/cart/Greeter#greet().
+shop shop/cart/Greeter#Plain#greet().(name)
+    Parameter name: name: str
+shop shop/cart/Percent#
+    TypeAlias Percent: pub type Percent = u64 where self <= 100
+shop shop/cart/checked().
+    Function checked: pub fn checked(n: u64) -> u64 fails { TooMany }
+    > Checks a count.
+shop shop/cart/checked().(n)
+    Parameter n: n: u64
+shop shop/cart/largest().
+    Function largest: pub fn largest<T: std.Ord>(xs: [T], fallback: T) -> bool
+shop shop/cart/largest().[T]
+    TypeParameter T
+shop shop/cart/largest().(xs)
+    Parameter xs: xs: [T]
+shop shop/cart/largest().(fallback)
+    Parameter fallback: fallback: T
+local 0
+    Variable x: x: T
+
+== main.blood
+  namespace shop
+//          ^^^^ definition shop shop/
+
+  fn describe(s: shop.cart.Status) -> str {
+//   ^^^^^^^^ definition shop shop/describe().
+//            ^ definition shop shop/describe().(s)
+//               ^^^^ reference shop shop/
+//                    ^^^^ reference shop shop/cart/
+//                         ^^^^^^ reference shop shop/cart/Status#
+      match s {
+//          ^ reference shop shop/describe().(s)
+          .Open => "open"
+//         ^^^^ reference shop shop/cart/Status#Open#
+          .Paid { at } => "paid at $at"
+//         ^^^^ reference shop shop/cart/Status#Paid#
+//                ^^ definition local 0
+//                ^^ reference shop shop/cart/Status#Paid#at.
+//                                  ^^ reference local 0
+          shop.cart.Status.Held(n) => "held ${n + 1}"
+//        ^^^^ reference shop shop/
+//             ^^^^ reference shop shop/cart/
+//                  ^^^^^^ reference shop shop/cart/Status#
+//                         ^^^^ reference shop shop/cart/Status#Held#
+//                              ^ definition local 1
+//                                            ^ reference local 1
+      }
+  }
+
+  pub fn main() needs { std.sys.Stdio, shop.cart.Greeter } fails { std.sys.IoError } {
+//       ^^^^ definition shop shop/main().
+//                      ^^^ reference std std/
+//                          ^^^ reference std std/sys/
+//                              ^^^^^ reference std std/sys/Stdio#
+//                                     ^^^^ reference shop shop/
+//                                          ^^^^ reference shop shop/cart/
+//                                               ^^^^^^^ reference shop shop/cart/Greeter#
+//                                                                 ^^^ reference std std/
+//                                                                     ^^^ reference std std/sys/
+//                                                                         ^^^^^^^ reference std std/sys/IoError#
+      let line = shop.cart.Line.new("apple")
+//        ^^^^ definition local 2
+//               ^^^^ reference shop shop/
+//                    ^^^^ reference shop shop/cart/
+//                         ^^^^ reference shop shop/cart/Line#
+//                              ^^^ reference shop shop/cart/Line#new().
+      let lines: Vec<shop.cart.Line> = []
+//        ^^^^^ definition local 3
+//               ^^^ reference std std/Vec#
+//                   ^^^^ reference shop shop/
+//                        ^^^^ reference shop shop/cart/
+//                             ^^^^ reference shop shop/cart/Line#
+      lines.push(line.clone())
+//    ^^^^^ reference local 3
+//          ^^^^ reference std std/Vec#push().
+//               ^^^^ reference local 2
+      let sum = shop.cart.add(line.qty, line.total(5))
+//        ^^^ definition local 4
+//              ^^^^ reference shop shop/
+//                   ^^^^ reference shop shop/cart/
+//                        ^^^ reference shop shop/cart/add().
+//                            ^^^^ reference local 2
+//                                 ^^^ reference shop shop/cart/Line#qty.
+//                                      ^^^^ reference local 2
+//                                           ^^^^^ reference shop shop/cart/Line#total().
+      let sum = sum + line.price()
+//        ^^^ definition local 5
+//              ^^^ reference local 4
+//                    ^^^^ reference local 2
+//                         ^^^^^ reference shop shop/cart/Priced#price().
+      let st: shop.cart.Status = .Paid { at: sum }
+//        ^^ definition local 6
+//            ^^^^ reference shop shop/
+//                 ^^^^ reference shop shop/cart/
+//                      ^^^^^^ reference shop shop/cart/Status#
+//                                ^^^^ reference shop shop/cart/Status#Paid#
+//                                       ^^ reference shop shop/cart/Status#Paid#at.
+//                                           ^^^ reference local 5
+      let big = lines.filter { l => l.qty > 1 }
+//        ^^^ definition local 7
+//              ^^^^^ reference local 3
+//                    ^^^^^^ reference std std/Vec#filter().
+//                             ^ definition local 8
+//                                  ^ reference local 8
+//                                    ^^^ reference shop shop/cart/Line#qty.
+      let n = shop.cart.checked(sum) catch { shop.cart.TooMany { n } => n }
+//        ^ definition local 9
+//            ^^^^ reference shop shop/
+//                 ^^^^ reference shop shop/cart/
+//                      ^^^^^^^ reference shop shop/cart/checked().
+//                              ^^^ reference local 5
+//                                           ^^^^ reference shop shop/
+//                                                ^^^^ reference shop shop/cart/
+//                                                     ^^^^^^^ reference shop shop/cart/TooMany#
+//                                                               ^ definition local 10
+//                                                               ^ reference shop shop/cart/TooMany#n.
+//                                                                      ^ reference local 10
+      std.sys.Stdio.write_out("${describe(st)} $n ${big.len()} ${lines[0].sku}\n")?
+//    ^^^ reference std std/
+//        ^^^ reference std std/sys/
+//            ^^^^^ reference std std/sys/Stdio#
+//                  ^^^^^^^^^ reference std std/sys/Stdio#write_out().
+//                               ^^^^^^^^ reference shop shop/describe().
+//                                        ^^ reference local 6
+//                                              ^ reference local 9
+//                                                  ^^^ reference local 7
+//                                                      ^^^ reference std std/Vec#len().
+//                                                               ^^^^^ reference local 3
+//                                                                        ^^^ reference shop shop/cart/Line#sku.
+      std.sys.Stdio.write_out(shop.cart.Greeter.greet("bob"))?
+//    ^^^ reference std std/
+//        ^^^ reference std std/sys/
+//            ^^^^^ reference std std/sys/Stdio#
+//                  ^^^^^^^^^ reference std std/sys/Stdio#write_out().
+//                            ^^^^ reference shop shop/
+//                                 ^^^^ reference shop shop/cart/
+//                                      ^^^^^^^ reference shop shop/cart/Greeter#
+//                                              ^^^^^ reference shop shop/cart/Greeter#greet().
+  }
+
+  test "add adds" {
+//     ^^^^^^^^^^ definition shop shop/`test add adds`().
+      assert shop.cart.add(1, 2) == 3
+//           ^^^^ reference shop shop/
+//                ^^^^ reference shop shop/cart/
+//                     ^^^ reference shop shop/cart/add().
+  }
+
+shop shop/
+    Namespace shop
+shop shop/describe().
+    Function describe: fn describe(s: shop.cart.Status) -> str
+shop shop/describe().(s)
+    Parameter s: s: shop.cart.Status
+    typed as shop shop/cart/Status#
+local 0
+    Variable at: at: u64
+local 1
+    Variable n: n: u64
+shop shop/main().
+    Function main: pub fn main() needs { std.sys.Stdio, shop.cart.Greeter } fails { std.sys.IoError }
+local 2
+    Variable line: line: shop.cart.Line
+    typed as shop shop/cart/Line#
+local 3
+    Variable lines: lines: std.Vec<shop.cart.Line>
+    typed as std std/Vec#
+local 4
+    Variable sum: sum: u64
+local 5
+    Variable sum: sum: u64
+local 6
+    Variable st: st: shop.cart.Status
+    typed as shop shop/cart/Status#
+local 7
+    Variable big: big: std.Vec<shop.cart.Line>
+    typed as std std/Vec#
+local 8
+    Variable l: l: shop.cart.Line
+    typed as shop shop/cart/Line#
+local 9
+    Variable n: n: u64
+local 10
+    Variable n: n: u64
+shop shop/`test add adds`().
+    Function add adds: test "add adds"
+
+== tag.blood
+  /// Text with a price in it, written `shop.tag"..${line}.."`.
+  namespace shop.tag
+//          ^^^^ reference shop shop/
+//               ^^^ definition shop shop/tag/
+
+  pub struct Label {
+//           ^^^^^ definition shop shop/tag/Label#
+      pub text: str
+//        ^^^^ definition shop shop/tag/Label#text.
+      pub lines: u64
+//        ^^^^^ definition shop shop/tag/Label#lines.
+  }
+
+  pub struct LabelBuilder { priv label: Label }
+//           ^^^^^^^^^^^^ definition shop shop/tag/LabelBuilder#
+//                               ^^^^^ definition shop shop/tag/LabelBuilder#label.
+//                                      ^^^^^ reference shop shop/tag/Label#
+
+  @interpolator
+  pub fn begin(holes: u64, bytes: u64) -> LabelBuilder { LabelBuilder { label: Label { text: "", lines: 0 } } }
+//       ^^^^^ definition shop shop/tag/begin().
+//             ^^^^^ definition shop shop/tag/begin().(holes)
+//                         ^^^^^ definition shop shop/tag/begin().(bytes)
+//                                        ^^^^^^^^^^^^ reference shop shop/tag/LabelBuilder#
+//                                                       ^^^^^^^^^^^^ reference shop shop/tag/LabelBuilder#
+//                                                                      ^^^^^ reference shop shop/tag/LabelBuilder#label.
+//                                                                             ^^^^^ reference shop shop/tag/Label#
+//                                                                                     ^^^^ reference shop shop/tag/Label#text.
+//                                                                                               ^^^^^ reference shop shop/tag/Label#lines.
+
+  pub fn LabelBuilder.lit(mut b: LabelBuilder, text: str) { b.label.text.push(text) }
+//       ^^^^^^^^^^^^ reference shop shop/tag/LabelBuilder#
+//                    ^^^ definition shop shop/tag/LabelBuilder#lit().
+//                            ^ definition shop shop/tag/LabelBuilder#lit().(b)
+//                               ^^^^^^^^^^^^ reference shop shop/tag/LabelBuilder#
+//                                             ^^^^ definition shop shop/tag/LabelBuilder#lit().(text)
+//                                                          ^ reference shop shop/tag/LabelBuilder#lit().(b)
+//                                                            ^^^^^ reference shop shop/tag/LabelBuilder#label.
+//                                                                  ^^^^ reference shop shop/tag/Label#text.
+//                                                                       ^^^^ reference std std/text/push().
+//                                                                            ^^^^ reference shop shop/tag/LabelBuilder#lit().(text)
+
+  pub fn LabelBuilder.val(mut b: LabelBuilder, line: shop.cart.Line) {
+//       ^^^^^^^^^^^^ reference shop shop/tag/LabelBuilder#
+//                    ^^^ definition shop shop/tag/LabelBuilder#val().
+//                            ^ definition shop shop/tag/LabelBuilder#val().(b)
+//                               ^^^^^^^^^^^^ reference shop shop/tag/LabelBuilder#
+//                                             ^^^^ definition shop shop/tag/LabelBuilder#val().(line)
+//                                                   ^^^^ reference shop shop/
+//                                                        ^^^^ reference shop shop/cart/
+//                                                             ^^^^ reference shop shop/cart/Line#
+      b.label.text.push(line.sku)
+//    ^ reference shop shop/tag/LabelBuilder#val().(b)
+//      ^^^^^ reference shop shop/tag/LabelBuilder#label.
+//            ^^^^ reference shop shop/tag/Label#text.
+//                 ^^^^ reference std std/text/push().
+//                      ^^^^ reference shop shop/tag/LabelBuilder#val().(line)
+//                           ^^^ reference shop shop/cart/Line#sku.
+      b.label.lines += 1
+//    ^ reference shop shop/tag/LabelBuilder#val().(b)
+//      ^^^^^ reference shop shop/tag/LabelBuilder#label.
+//            ^^^^^ reference shop shop/tag/Label#lines.
+  }
+
+  pub fn LabelBuilder.finish(move b: LabelBuilder) -> Label { move b.label }
+//       ^^^^^^^^^^^^ reference shop shop/tag/LabelBuilder#
+//                    ^^^^^^ definition shop shop/tag/LabelBuilder#finish().
+//                                ^ definition shop shop/tag/LabelBuilder#finish().(b)
+//                                   ^^^^^^^^^^^^ reference shop shop/tag/LabelBuilder#
+//                                                    ^^^^^ reference shop shop/tag/Label#
+//                                                                 ^ reference shop shop/tag/LabelBuilder#finish().(b)
+//                                                                   ^^^^^ reference shop shop/tag/LabelBuilder#label.
+
+  /// How to print a page of labels.
+  pub struct Page {
+//           ^^^^ definition shop shop/tag/Page#
+      pub size: u64 = 10
+//        ^^^^ definition shop shop/tag/Page#size.
+      pub gap: Option<u64> = .None
+//        ^^^ definition shop shop/tag/Page#gap.
+//             ^^^^^^ reference std std/Option#
+//                            ^^^^ reference std std/Option#None#
+  }
+
+  pub struct Pair<A, B> {
+//           ^^^^ definition shop shop/tag/Pair#
+//                ^ definition shop shop/tag/Pair#[A]
+//                   ^ definition shop shop/tag/Pair#[B]
+      pub left: A
+//        ^^^^ definition shop shop/tag/Pair#left.
+//              ^ reference shop shop/tag/Pair#[A]
+      pub right: B
+//        ^^^^^ definition shop shop/tag/Pair#right.
+//               ^ reference shop shop/tag/Pair#[B]
+  }
+
+  pub fn pages(count: u64, page: Page) -> u64 { count / page.size + (page.gap ?? 0) }
+//       ^^^^^ definition shop shop/tag/pages().
+//             ^^^^^ definition shop shop/tag/pages().(count)
+//                         ^^^^ definition shop shop/tag/pages().(page)
+//                               ^^^^ reference shop shop/tag/Page#
+//                                              ^^^^^ reference shop shop/tag/pages().(count)
+//                                                      ^^^^ reference shop shop/tag/pages().(page)
+//                                                           ^^^^ reference shop shop/tag/Page#size.
+//                                                                   ^^^^ reference shop shop/tag/pages().(page)
+//                                                                        ^^^ reference shop shop/tag/Page#gap.
+
+  /// The price of either side, for anything that has one.
+  pub fn cheapest<T: shop.cart.Priced>(pair: Pair<T, T>) -> u64 {
+//       ^^^^^^^^ definition shop shop/tag/cheapest().
+//                ^ definition shop shop/tag/cheapest().[T]
+//                   ^^^^ reference shop shop/
+//                        ^^^^ reference shop shop/cart/
+//                             ^^^^^^ reference shop shop/cart/Priced#
+//                                     ^^^^ definition shop shop/tag/cheapest().(pair)
+//                                           ^^^^ reference shop shop/tag/Pair#
+//                                                ^ reference shop shop/tag/cheapest().[T]
+//                                                   ^ reference shop shop/tag/cheapest().[T]
+      std.num.min(pair.left.price(), pair.right.price())
+//    ^^^ reference std std/
+//        ^^^ reference std std/num/
+//            ^^^ reference std std/num/min().
+//                ^^^^ reference shop shop/tag/cheapest().(pair)
+//                     ^^^^ reference shop shop/tag/Pair#left.
+//                          ^^^^^ reference shop shop/cart/Priced#price().
+//                                   ^^^^ reference shop shop/tag/cheapest().(pair)
+//                                        ^^^^^ reference shop shop/tag/Pair#right.
+//                                              ^^^^^ reference shop shop/cart/Priced#price().
+  }
+
+  test "labels and pages" {
+//     ^^^^^^^^^^^^^^^^^^ definition shop shop/tag/`test labels and pages`().
+      let line = shop.cart.Line.new("apple")
+//        ^^^^ definition local 0
+//               ^^^^ reference shop shop/
+//                    ^^^^ reference shop shop/cart/
+//                         ^^^^ reference shop shop/cart/Line#
+//                              ^^^ reference shop shop/cart/Line#new().
+      let label = shop.tag"One $line, please"
+//        ^^^^^ definition local 1
+//                ^^^^ reference shop shop/
+//                     ^^^ reference shop shop/tag/
+//                              ^^^^ reference local 0
+      assert label.lines == 1
+//           ^^^^^ reference local 1
+//                 ^^^^^ reference shop shop/tag/Label#lines.
+      assert pages(label.lines, size: 5, gap: .Some(2)) == 2
+//           ^^^^^ reference shop shop/tag/pages().
+//                 ^^^^^ reference local 1
+//                       ^^^^^ reference shop shop/tag/Label#lines.
+//                              ^^^^ reference shop shop/tag/Page#size.
+//                                       ^^^ reference shop shop/tag/Page#gap.
+//                                             ^^^^ reference std std/Option#Some#
+      assert cheapest(Pair<shop.cart.Line, shop.cart.Line> { left: line.clone(), right: line }) == 6
+//           ^^^^^^^^ reference shop shop/tag/cheapest().
+//                    ^^^^ reference shop shop/tag/Pair#
+//                         ^^^^ reference shop shop/
+//                              ^^^^ reference shop shop/cart/
+//                                   ^^^^ reference shop shop/cart/Line#
+//                                         ^^^^ reference shop shop/
+//                                              ^^^^ reference shop shop/cart/
+//                                                   ^^^^ reference shop shop/cart/Line#
+//                                                           ^^^^ reference shop shop/tag/Pair#left.
+//                                                                 ^^^^ reference local 0
+//                                                                               ^^^^^ reference shop shop/tag/Pair#right.
+//                                                                                      ^^^^ reference local 0
+      let first = try { shop.cart.checked(500)? }
+//        ^^^^^ definition local 2
+//                      ^^^^ reference shop shop/
+//                           ^^^^ reference shop shop/cart/
+//                                ^^^^^^^ reference shop shop/cart/checked().
+      assert first is .Err(shop.cart.TooMany { n }) && n == 500
+//           ^^^^^ reference local 2
+//                     ^^^ reference std std/Result#Err#
+//                         ^^^^ reference shop shop/
+//                              ^^^^ reference shop shop/cart/
+//                                   ^^^^^^^ reference shop shop/cart/TooMany#
+//                                             ^ definition local 3
+//                                             ^ reference shop shop/cart/TooMany#n.
+//                                                     ^ reference local 3
+  }
+
+shop shop/tag/
+    Namespace shop.tag
+    > Text with a price in it, written `shop.tag"..${line}.."`.
+shop shop/tag/Label#
+    Struct Label: pub struct Label
+shop shop/tag/Label#text.
+    Field text: pub text: str
+shop shop/tag/Label#lines.
+    Field lines: pub lines: u64
+shop shop/tag/LabelBuilder#
+    Struct LabelBuilder: pub struct LabelBuilder
+shop shop/tag/LabelBuilder#label.
+    Field label: priv label: Label
+    typed as shop shop/tag/Label#
+shop shop/tag/begin().
+    Function begin: pub fn begin(holes: u64, bytes: u64) -> LabelBuilder
+shop shop/tag/begin().(holes)
+    Parameter holes: holes: u64
+shop shop/tag/begin().(bytes)
+    Parameter bytes: bytes: u64
+shop shop/tag/LabelBuilder#lit().
+    Method lit: pub fn LabelBuilder.lit(mut b: LabelBuilder, text: str)
+shop shop/tag/LabelBuilder#lit().(b)
+    Parameter b: b: shop.tag.LabelBuilder
+    typed as shop shop/tag/LabelBuilder#
+shop shop/tag/LabelBuilder#lit().(text)
+    Parameter text: text: str
+shop shop/tag/LabelBuilder#val().
+    Method val: pub fn LabelBuilder.val(mut b: LabelBuilder, line: shop.cart.Line)
+shop shop/tag/LabelBuilder#val().(b)
+    Parameter b: b: shop.tag.LabelBuilder
+    typed as shop shop/tag/LabelBuilder#
+shop shop/tag/LabelBuilder#val().(line)
+    Parameter line: line: shop.cart.Line
+    typed as shop shop/cart/Line#
+shop shop/tag/LabelBuilder#finish().
+    Method finish: pub fn LabelBuilder.finish(move b: LabelBuilder) -> Label
+shop shop/tag/LabelBuilder#finish().(b)
+    Parameter b: b: shop.tag.LabelBuilder
+    typed as shop shop/tag/LabelBuilder#
+shop shop/tag/Page#
+    Struct Page: pub struct Page
+    > How to print a page of labels.
+shop shop/tag/Page#size.
+    Field size: pub size: u64 = 10
+shop shop/tag/Page#gap.
+    Field gap: pub gap: Option<u64> = .None
+    typed as std std/Option#
+shop shop/tag/Pair#
+    Struct Pair: pub struct Pair<A, B>
+shop shop/tag/Pair#[A]
+    TypeParameter A
+shop shop/tag/Pair#[B]
+    TypeParameter B
+shop shop/tag/Pair#left.
+    Field left: pub left: A
+shop shop/tag/Pair#right.
+    Field right: pub right: B
+shop shop/tag/pages().
+    Function pages: pub fn pages(count: u64, page: Page) -> u64
+shop shop/tag/pages().(count)
+    Parameter count: count: u64
+shop shop/tag/pages().(page)
+    Parameter page: page: shop.tag.Page
+    typed as shop shop/tag/Page#
+shop shop/tag/cheapest().
+    Function cheapest: pub fn cheapest<T: shop.cart.Priced>(pair: Pair<T, T>) -> u64
+    > The price of either side, for anything that has one.
+shop shop/tag/cheapest().[T]
+    TypeParameter T
+shop shop/tag/cheapest().(pair)
+    Parameter pair: pair: shop.tag.Pair<T, T>
+    typed as shop shop/tag/Pair#
+shop shop/tag/`test labels and pages`().
+    Function labels and pages: test "labels and pages"
+local 0
+    Variable line: line: shop.cart.Line
+    typed as shop shop/cart/Line#
+local 1
+    Variable label: label: shop.tag.Label
+    typed as shop shop/tag/Label#
+local 2
+    Variable first: first: std.Result<u64, shop.cart.TooMany>
+    typed as std std/Result#
+local 3
+    Variable n: n: u64
+
+== outside the project
+std std/
+    Namespace std
+std std/Copy#
+    Trait Copy
+std std/Eq#
+    Trait Eq
+std std/Option#
+    Enum Option
+std std/Option#None#
+    EnumMember None
+std std/Option#Some#
+    EnumMember Some
+std std/Ord#
+    Trait Ord
+std std/Result#
+    Enum Result
+std std/Result#Err#
+    EnumMember Err
+std std/Vec#
+    Struct Vec
+std std/Vec#filter().
+    Method filter
+std std/Vec#len().
+    Method len
+std std/Vec#push().
+    Method push
+std std/num/
+    Namespace std.num
+std std/num/min().
+    Function min
+std std/sys/
+    Namespace std.sys
+std std/sys/IoError#
+    Struct IoError
+std std/sys/Stdio#
+    Interface Stdio
+std std/sys/Stdio#write_out().
+    AbstractMethod write_out
+std std/text/push().
+    Function push

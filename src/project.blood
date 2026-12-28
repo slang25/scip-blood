@@ -1,0 +1,121 @@
+/// The Blood files of a project and the package each one belongs to.
+namespace scip_blood.project
+
+pub struct Package {
+    pub name: str
+    pub version: str
+    /// The directory of its `package.blood`, absolute.
+    pub dir: str
+}
+
+pub struct Source {
+    /// Absolute path.
+    pub path: str
+    pub text: str
+    /// An index into `Project.packages`.
+    pub package: u64
+}
+
+pub struct Project {
+    /// Absolute path.
+    pub root: str
+    pub packages: Vec<Package> = []
+    pub sources: Vec<Source> = []
+    /// Files that could not be read as text.
+    pub unreadable: Vec<str> = []
+}
+
+pub enum Fault {
+    /// No `package.blood` or `workspace.blood` at the root.
+    NoManifest { dir: str }
+    Unreadable { path: str }
+}
+
+/// Reads the project at `dir`: one package, or every package under a workspace.
+pub fn load(dir: str) -> Project needs { std.sys.Fs } fails { Fault } {
+    let root = std.sys.Fs.resolve(dir) catch { std.sys.IoError { .. } => fail Fault.Unreadable { path: dir.clone() } }
+    let out = Project { root: root.clone() }
+    let workspace = is_file("$root/workspace.blood")
+    if !workspace && !is_file("$root/package.blood") { fail Fault.NoManifest { dir: root } }
+    walk(root, .None, workspace, mut out)?
+    out
+}
+
+/// The package that holds the file at `path`, with all its files: a dependency, somewhere outside
+/// the project.
+pub fn load_package_of(path: str) -> Option<Project> needs { std.sys.Fs } {
+    let dir = path.clone()
+    loop {
+        let cut = last_slash(dir) ?? return .None
+        dir = dir[0..cut].clone()
+        if is_file("$dir/package.blood") { break }
+    }
+    // An unreadable dependency leaves its names unresolved, which the report lists.
+    let found = load(dir) catch { Fault.NoManifest { .. } | Fault.Unreadable { .. } => return .None }
+    .Some(found)
+}
+
+priv fn last_slash(path: str) -> Option<u64> {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' { return .Some(i) }
+    }
+    .None
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+/// Adds the files under `dir` in name order. A nested package is part of a workspace, and is
+/// someone else's project otherwise.
+priv fn walk(dir: str, within: Option<u64>, workspace: bool, mut out: Project) needs { std.sys.Fs } fails { Fault } {
+    let package = within
+    if is_file("$dir/package.blood") {
+        if within is .Some && !workspace { return }
+        let text = std.sys.Fs.read_text("$dir/package.blood") catch { _ => fail Fault.Unreadable { path: "$dir/package.blood" } }
+        package = .Some(out.packages.len())
+        out.packages.push(Package { name: manifest_field(text, "name"), version: manifest_field(text, "version"), dir: dir.clone() })
+    }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => fail Fault.Unreadable { path: dir.clone() } }
+    let names: Vec<str> = []
+    let dirs: Vec<str> = []
+    for e in entries {
+        if e.name.starts_with(".") || e.name == "target" || e.name == "node_modules" { continue }
+        if e.kind is .Dir { dirs.push(e.name.clone()) }
+        let manifest = e.name == "package.blood" || e.name == "workspace.blood"
+        if e.kind is .File && e.name.ends_with(".blood") && !manifest { names.push(e.name.clone()) }
+    }
+    names.sort()
+    dirs.sort()
+    if package is .Some(p) {
+        for name in names {
+            let path = "$dir/$name"
+            let text = std.sys.Fs.read_text(path) catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => {
+                    out.unreadable.push(path)
+                    continue
+                }
+            }
+            out.sources.push(Source { path, text, package: p })
+        }
+    }
+    for name in dirs { walk("$dir/$name", package, workspace, mut out)? }
+}
+
+/// The string a manifest gives for its own `field`, or `""`.
+pub fn manifest_field(text: str, field: str) -> str {
+    let t = scip_blood.lex.scan(text)
+    let i: u64 = 0
+    while i < t.items.len() && !t.is_punct(i, scip_blood.lex.LBRACE) { i += 1 }
+    i += 1
+    while i < t.items.len() {
+        if t.is_word(i, field) && t.is_punct(i + 1, scip_blood.lex.COLON) && i + 2 < t.items.len()
+            && t.items[i + 2].kind is .StrOpen && t.items[i + 2].mate is .Some(close) {
+            return t.text[t.items[i + 2].hi..t.items[close].lo].clone()
+        }
+        i = t.after(i)
+    }
+    ""
+}

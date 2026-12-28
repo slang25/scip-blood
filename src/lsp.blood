@@ -1,0 +1,303 @@
+/// A batch client for `blood lsp`: which declaration or local each name refers to.
+///
+/// Every request is written up front and the answers are read back in one pass, so a project costs
+/// a few processes and no round trips. The server re-reads the project for each open document,
+/// which makes one process quadratic in files, so the files are split into shards.
+namespace scip_blood.lsp
+
+/// A file to ask about, and the tokens to ask at.
+pub struct Request {
+    /// Absolute path.
+    pub path: str
+    pub text: str
+    pub places: Vec<scip_blood.lex.Position>
+}
+
+/// Where a definition starts.
+pub struct Target {
+    pub path: str
+    pub at: scip_blood.lex.Position
+}
+
+pub struct Answer {
+    pub target: Option<Target> = .None
+    /// The hover text, asked for only where there is no target. `std` answers with this alone.
+    pub hover: str = ""
+}
+
+/// One error the compiler reports in a file.
+pub struct Problem {
+    pub path: str
+    pub at: scip_blood.lex.Position
+    pub message: str
+}
+
+pub struct Reply {
+    pub path: str
+    /// Whether the compiler listed any declaration in the file.
+    pub loaded: bool = false
+    /// One for each place asked about, in order.
+    pub answers: Vec<Answer> = []
+    pub problems: Vec<Problem> = []
+}
+
+/// Why no answers came back.
+pub enum Fault {
+    /// `blood` could not be started, or stopped early.
+    Server { message: str }
+}
+
+pub struct Options {
+    /// The `blood` binary.
+    pub blood: str
+    /// The project root, absolute.
+    pub root: str
+    pub jobs: u64
+}
+
+/// Files per server process. More files make each process slower, fewer make more processes load
+/// the project.
+const SHARD_FILES: u64 = 6
+
+priv struct Outcome {
+    priv replies: Vec<Reply> = []
+    priv error: Option<str> = .None
+}
+
+/// Asks about every file. The replies are in the order of `requests`.
+pub fn ask(requests: [Request], options: Options) -> Vec<Reply> needs { std.sys.Process, std.tasks.Tasks } fails { Fault } {
+    let shards = (requests.len() + SHARD_FILES - 1) / SHARD_FILES
+    let workers = std.num.max(std.num.min(options.jobs, shards), 1)
+    let seats: Vec<u64> = []
+    for i in 0..workers { seats.push(i) }
+    let done = std.tasks.par_map(seats.view_of(), |seat| run_worker(requests, options, seat, workers, shards))
+    let out: Vec<Reply> = Vec.with_capacity(requests.len())
+    for shard in 0..shards {
+        let part = done[shard % workers]
+        if part.error is .Some(message) { fail Fault.Server { message: message.clone() } }
+        let first = shard / workers * SHARD_FILES
+        for k in first..std.num.min(first + SHARD_FILES, part.replies.len()) { out.push(part.replies[k].clone()) }
+    }
+    out
+}
+
+/// Runs shards `seat`, `seat + workers`, .. one after another.
+priv fn run_worker(requests: [Request], options: Options, seat: u64, workers: u64, shards: u64) -> Outcome from {} needs { std.sys.Process } {
+    let out = Outcome {}
+    let shard = seat
+    while shard < shards {
+        let lo = shard * SHARD_FILES
+        let files = requests[lo..std.num.min(lo + SHARD_FILES, requests.len())]
+        let raw = converse(options, script(files, options.root)) catch {
+            std.sys.IoError { .. } => {
+                out.error = .Some("could not run `${options.blood} lsp`")
+                return out
+            }
+        }
+        match read_replies(raw.view_of(), files) {
+            .Some(replies) => for r in replies { out.replies.push(r.clone()) }
+            .None => {
+                out.error = .Some("`${options.blood} lsp` stopped before it answered")
+                return out
+            }
+        }
+        shard += workers
+    }
+    out
+}
+
+/// Writes `input` to one server and returns everything it says.
+priv fn converse(options: Options, input: str) -> std.bytes.Bytes needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(options.blood)
+    cmd.args = ["lsp"]
+    cmd.cwd = options.root.clone()
+    let how = std.sys.SpawnOptions.piped()
+    how.stderr = .Null
+    let child = std.sys.spawn_io(cmd, how)?
+    let out = std.bytes.Bytes.new()
+    let talked = try exchange(mut child, input, mut out)
+    if talked is .Err(e) {
+        std.sys.IoChild.abort(move child)
+        fail e.clone()
+    }
+    std.sys.IoChild.close_exit(move child)?
+    out
+}
+
+priv fn exchange(mut child: std.sys.IoChild, input: str, mut out: std.bytes.Bytes) needs { std.sys.Process } fails { std.sys.IoError } {
+    child.write_all(input)?
+    child.close_stdin()
+    while child.read_stdout_some(mut out)? > 0 {}
+}
+
+priv fn frame(mut out: str, body: str) {
+    out.push("Content-Length: ${body.len()}\r\n\r\n")
+    out.push(body)
+}
+
+/// Request ids: 0 opens the session, then each file takes one for its symbols and two for each
+/// place, a definition and a hover.
+priv fn script(files: [Request], root: str) -> str {
+    let out = ""
+    let root_uri = std.json.encode<str>(uri_of(root))
+    let params = "{\"rootUri\":$root_uri,\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-8\"]}}}"
+    frame(mut out, "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":$params}")
+    frame(mut out, r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#)
+    for f in files {
+        let uri = std.json.encode<str>(uri_of(f.path))
+        let text = std.json.encode<str>(f.text)
+        let document = "{\"uri\":$uri,\"languageId\":\"blood\",\"version\":1,\"text\":$text}"
+        frame(mut out, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":$document}}")
+    }
+    let id: u64 = 0
+    for f in files {
+        let document = "\"textDocument\":{\"uri\":${std.json.encode<str>(uri_of(f.path))}}"
+        id += 1
+        ask_for(mut out, id, "documentSymbol", document)
+        for p in f.places {
+            let at = "$document,\"position\":{\"line\":${p.line},\"character\":${p.col}}"
+            ask_for(mut out, id + 1, "definition", at)
+            ask_for(mut out, id + 2, "hover", at)
+            id += 2
+        }
+    }
+    frame(mut out, "{\"jsonrpc\":\"2.0\",\"id\":${id + 1},\"method\":\"shutdown\"}")
+    frame(mut out, r#"{"jsonrpc":"2.0","method":"exit"}"#)
+    out.clone()
+}
+
+priv fn ask_for(mut out: str, id: u64, what: str, params: str) {
+    frame(mut out, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"textDocument/$what\",\"params\":{$params}}")
+}
+
+/// Reads the framed answers in `raw`, or `None` when any is missing or malformed.
+priv fn read_replies(raw: [u8], files: [Request]) -> Option<Vec<Reply>> from {} {
+    let replies: Vec<Reply> = []
+    // `first[i]` is the id of file `i`'s symbol request.
+    let first: Vec<u64> = []
+    let id: u64 = 1
+    for f in files {
+        let answers: Vec<Answer> = Vec.with_capacity(f.places.len())
+        for _ in f.places { answers.push(Answer {}) }
+        replies.push(Reply { path: f.path.clone(), answers })
+        first.push(id)
+        id += 1 + 2 * f.places.len()
+    }
+    let seen: u64 = 0
+    let at: u64 = 0
+    while at < raw.len() {
+        let body = next_frame(raw, mut at) ?? return .None
+        read_message(body, first.view_of(), id, mut replies, mut seen) catch { std.json.Bad { .. } => return .None }
+    }
+    // Every request but the hovers skipped here has an answer, plus the session's own two.
+    if seen == id + 1 { .Some(replies) } else { .None }
+}
+
+/// The body of the frame at `at`, moving `at` past it.
+priv fn next_frame(raw: [u8], mut at: u64) -> Option<[u8]> {
+    let len: u64 = 0
+    loop {
+        let end = at
+        while end < raw.len() && raw[end] != '\n' { end += 1 }
+        if end >= raw.len() { return .None }
+        let blank = end - at <= 1
+        let line = raw[at..end]
+        at = end + 1
+        if blank { break }
+        // The only header with digits is the length.
+        for b in line {
+            if scip_blood.lex.is_digit(b) { len = len * 10 + (b - '0').to_u64() }
+        }
+    }
+    if at + len > raw.len() { return .None }
+    let body = raw[at..at + len]
+    at += len
+    .Some(body)
+}
+
+priv fn read_message(body: [u8], first: [u64], end: u64, mut replies: Vec<Reply>, mut seen: u64) fails { std.json.Bad } {
+    let msg = std.json.Cursor.new(body)
+    let id = msg.opt_u64("id")? ?? {
+        if msg.str_or("method", "")? == "textDocument/publishDiagnostics" { read_problems(msg.field("params")?, mut replies)? }
+        return
+    }
+    seen += 1
+    if id == 0 || id >= end { return }
+    let result = msg.opt_field("result")? ?? return
+    let file = first.len() - 1
+    while first[file] > id { file -= 1 }
+    let slot = id - first[file]
+    if slot == 0 {
+        replies[file].loaded = result.next_elem()? is .Some
+        return
+    }
+    let place = (slot - 1) / 2
+    if slot % 2 == 1 {
+        replies[file].answers[place].target = .Some(Target { path: path_of(result.field("uri")?.as_str()?), at: read_start(result)? })
+    } else if replies[file].answers[place].target is .None {
+        replies[file].answers[place].hover = result.field("contents")?.str_or("value", "")?
+    }
+}
+
+priv fn read_start(located: std.json.Cursor) -> scip_blood.lex.Position fails { std.json.Bad } {
+    let start = located.field("range")?.field("start")?
+    scip_blood.lex.Position { line: start.field("line")?.as_u64()?, col: start.field("character")?.as_u64()? }
+}
+
+/// Keeps the errors of the latest report on a file. Each opened document reports again.
+priv fn read_problems(params: std.json.Cursor, mut replies: Vec<Reply>) fails { std.json.Bad } {
+    let path = path_of(params.field("uri")?.as_str()?)
+    let list = params.field("diagnostics")?
+    let found: Vec<Problem> = []
+    loop {
+        let d = list.next_elem()? ?? break
+        if d.u64_or("severity", 1)? == 1 {
+            found.push(Problem { path: path.clone(), at: read_start(d)?, message: d.str_or("message", "")? })
+        }
+    }
+    for i in 0..replies.len() {
+        if replies[i].path == path { replies[i].problems = found.clone() }
+    }
+}
+
+const HEX: str = "0123456789ABCDEF"
+
+/// `path` as a `file://` URI.
+pub fn uri_of(path: str) -> str {
+    let out = "file://"
+    let from: u64 = 0
+    let src: [u8] = path
+    for i in 0..src.len() {
+        let b = src[i]
+        if scip_blood.lex.is_ident_byte(b) || b == '/' || b == '-' || b == '.' || b == '~' { continue }
+        // Between two bytes of one character there is nothing to copy, and no place to slice.
+        if from < i { out.push(path[from..i]) }
+        let hi = (b >> 4).to_u64()
+        let lo = (b & 15).to_u64()
+        out.push("%${HEX[hi..hi + 1]}${HEX[lo..lo + 1]}")
+        from = i + 1
+    }
+    out.push(path[from..path.len()])
+    out.clone()
+}
+
+/// The path a `file://` URI names.
+pub fn path_of(uri: str) -> str from {} {
+    let src: [u8] = uri
+    let out: Vec<u8> = []
+    let i: u64 = if uri.starts_with("file://") { 7 } else { 0 }
+    while i < src.len() {
+        if src[i] == '%' && i + 2 < src.len() {
+            out.push(hex_digit(src[i + 1]) * 16 + hex_digit(src[i + 2]))
+            i += 3
+        } else {
+            out.push(src[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn hex_digit(b: u8) -> u8 {
+    if b >= 'a' && b <= 'f' { b - 'a' + 10 } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else if scip_blood.lex.is_digit(b) { b - '0' } else { 0 }
+}

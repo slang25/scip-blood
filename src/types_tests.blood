@@ -1,0 +1,29 @@
+namespace scip_blood.types
+
+priv fn reads(src: str) -> str { show(parse(scip_blood.lex.scan(src), 0).ty) }
+
+test "paths, generics and lists" {
+    assert reads("std.Map<str, Vec<shop.Line>>") == "std.Map<str, Vec<shop.Line>>"
+    assert reads("view [u8]") == "[u8]"
+    assert reads("[u8; 32]") == "[u8]"
+    assert reads("buf<T>") == "[T]"
+    assert reads("mut std.Option<(str, u64)>") == "std.Option<(str, u64)>"
+}
+
+test "function types keep parameters then the result" {
+    assert reads("T -> bool") == "fn(T, bool)"
+    assert reads("(mut T, a: U) -> R fails E") == "fn(T, U, R)"
+    assert reads("fn(A) -> B") == "fn(A, B)"
+    assert reads("|str, u64| -> ()") == "fn(str, u64, ())"
+    assert reads("() -> R") == "fn(R)"
+    assert reads("(A -> B)") == "fn(A, B)"
+}
+
+test "unifying a signature with a receiver binds its parameters" {
+    let binds = Binds {}
+    let vec_t = Ty { head: .Name("std.Vec"), args: [Ty { head: .Param("T") }] }
+    let vec_line = Ty { head: .Name("std.Vec"), args: [named("shop.Line")] }
+    unify(vec_t, vec_line, mut binds)
+    assert show(substitute(Ty { head: .Param("T") }, binds)) == "shop.Line"
+    assert substitute(Ty { head: .Param("U") }, binds).is_unknown()
+}

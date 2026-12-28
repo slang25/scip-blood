@@ -1,0 +1,49 @@
+/// Text with a price in it, written `shop.tag"..${line}.."`.
+namespace shop.tag
+
+pub struct Label {
+    pub text: str
+    pub lines: u64
+}
+
+pub struct LabelBuilder { priv label: Label }
+
+@interpolator
+pub fn begin(holes: u64, bytes: u64) -> LabelBuilder { LabelBuilder { label: Label { text: "", lines: 0 } } }
+
+pub fn LabelBuilder.lit(mut b: LabelBuilder, text: str) { b.label.text.push(text) }
+
+pub fn LabelBuilder.val(mut b: LabelBuilder, line: shop.cart.Line) {
+    b.label.text.push(line.sku)
+    b.label.lines += 1
+}
+
+pub fn LabelBuilder.finish(move b: LabelBuilder) -> Label { move b.label }
+
+/// How to print a page of labels.
+pub struct Page {
+    pub size: u64 = 10
+    pub gap: Option<u64> = .None
+}
+
+pub struct Pair<A, B> {
+    pub left: A
+    pub right: B
+}
+
+pub fn pages(count: u64, page: Page) -> u64 { count / page.size + (page.gap ?? 0) }
+
+/// The price of either side, for anything that has one.
+pub fn cheapest<T: shop.cart.Priced>(pair: Pair<T, T>) -> u64 {
+    std.num.min(pair.left.price(), pair.right.price())
+}
+
+test "labels and pages" {
+    let line = shop.cart.Line.new("apple")
+    let label = shop.tag"One $line, please"
+    assert label.lines == 1
+    assert pages(label.lines, size: 5, gap: .Some(2)) == 2
+    assert cheapest(Pair<shop.cart.Line, shop.cart.Line> { left: line.clone(), right: line }) == 6
+    let first = try { shop.cart.checked(500)? }
+    assert first is .Err(shop.cart.TooMany { n }) && n == 500
+}

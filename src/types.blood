@@ -1,0 +1,260 @@
+/// Written types, reduced to what member resolution needs: a head and its arguments.
+///
+/// `view`, `mut`, `move` and `dyn` are dropped, because a field is reached the same way through all
+/// of them, and slices, arrays and `buf` share one head.
+namespace scip_blood.types
+
+pub enum Head {
+    /// Not known, or not worth modelling. Nothing resolves through it.
+    Unknown
+    /// A nominal or builtin type. The name is as written until a scope resolves it.
+    Name(str)
+    /// A type parameter of the enclosing declaration.
+    Param(str)
+    Tuple
+    /// `[T]`, `[T; N]` or `buf<T>`; the element is `args[0]`.
+    List
+    /// A function or closure type: its parameters, then its result.
+    Fn
+}
+
+pub struct Ty {
+    pub head: Head = .Unknown
+    pub args: Vec<Ty> = []
+}
+
+pub fn unknown() -> Ty { Ty {} }
+
+pub fn named(name: str) -> Ty from {} { Ty { head: .Name(name.clone()) } }
+
+pub fn Ty.is_unknown(t: Ty) -> bool { t.head is .Unknown }
+
+pub fn Ty.name(t: Ty) -> Option<str> from {} {
+    match t.head {
+        .Name(n) => .Some(n.clone())
+        _ => .None
+    }
+}
+
+/// Argument `i`, or `Unknown` when there is none.
+pub fn Ty.arg(t: Ty, i: u64) -> Ty from {} { if i < t.args.len() { t.args[i].clone() } else { unknown() } }
+
+/// Type parameter bindings, innermost last.
+pub struct Binds {
+    pub names: Vec<str> = []
+    pub types: Vec<Ty> = []
+}
+
+pub fn Binds.get(b: Binds, name: str) -> Option<Ty> from {} {
+    for i in 0..b.names.len() {
+        if b.names[i] == name { return .Some(b.types[i].clone()) }
+    }
+    .None
+}
+
+pub fn Binds.put(mut b: Binds, name: str, ty: Ty) {
+    if ty.is_unknown() { return }
+    for have in b.names {
+        if have == name { return }
+    }
+    b.names.push(name.clone())
+    b.types.push(ty.clone())
+}
+
+/// Replaces every bound parameter in `t`. An unbound one becomes `Unknown`, so a guess can never
+/// leak out of the declaration that wrote it.
+pub fn substitute(t: Ty, binds: Binds) -> Ty from {} {
+    if t.head is .Param(p) { return binds.get(p) ?? unknown() }
+    let args: Vec<Ty> = Vec.with_capacity(t.args.len())
+    for a in t.args { args.push(substitute(a, binds)) }
+    Ty { head: t.head.clone(), args }
+}
+
+/// Binds the parameters of `pattern` that `actual` decides.
+pub fn unify(pattern: Ty, actual: Ty, mut binds: Binds) {
+    if actual.is_unknown() { return }
+    if pattern.head is .Param(p) {
+        binds.put(p, actual)
+        return
+    }
+    let same = match pattern.head {
+        .Name(a) => match actual.head {
+            .Name(b) => a == b
+            // `Vec<T>` lends itself as `[T]`, and the reverse never helps.
+            _ => false
+        }
+        .Tuple => actual.head is .Tuple
+        .List => actual.head is .List || is_vec(actual)
+        .Fn => actual.head is .Fn
+        _ => false
+    }
+    if !same { return }
+    for i in 0..std.num.min(pattern.args.len(), actual.args.len()) {
+        unify(pattern.args[i], actual.args[i], mut binds)
+    }
+}
+
+pub fn is_vec(t: Ty) -> bool {
+    match t.head {
+        .Name(n) => n == "std.Vec"
+        _ => false
+    }
+}
+
+/// A parsed type and the token after it.
+pub struct Parsed {
+    pub ty: Ty
+    pub next: u64
+}
+
+/// Reads the type at token `at`. Text that is no type answers `Unknown` and still moves forward.
+pub fn parse(t: scip_blood.lex.Tokens, at: u64) -> Parsed from {} {
+    let atom = parse_atom(t, at)
+    if !t.is_punct(atom.next, scip_blood.lex.ARROW) { return atom }
+    // `A -> B`, and `(A, B) -> C`, whose tuple holds the parameters.
+    let Parsed { ty, next } = atom
+    let ret = parse(t, next + 1)
+    let args: Vec<Ty> = match ty.head {
+        .Tuple => ty.args.clone()
+        _ => [ty.clone()]
+    }
+    args.push(ret.ty.clone())
+    Parsed { ty: Ty { head: .Fn, args }, next: ret.next }
+}
+
+/// The comma-separated types in the group that `open` starts, past any `mut` or `name:` before each.
+priv fn parse_group(t: scip_blood.lex.Tokens, open: u64, close: u64) -> Vec<Ty> from {} {
+    let out: Vec<Ty> = []
+    let i = open + 1
+    while i < close {
+        if t.is_punct(i, scip_blood.lex.COMMA) {
+            i += 1
+            continue
+        }
+        if t.is_ident(i) && t.is_punct(i + 1, scip_blood.lex.COLON) { i += 2 }
+        let p = parse(t, i)
+        i = std.num.max(p.next, i + 1)
+        out.push(p.ty.clone())
+        while i < close && !t.is_punct(i, scip_blood.lex.COMMA) { i = t.after(i) }
+    }
+    out
+}
+
+priv fn parse_atom(t: scip_blood.lex.Tokens, at: u64) -> Parsed from {} {
+    let i = at
+    while t.is_punct(i, scip_blood.lex.QUESTION) || is_mode(t, i) { i += 1 }
+    if i >= t.items.len() { return Parsed { ty: unknown(), next: i } }
+    let code = t.items[i].code
+    if t.items[i].kind is .Punct {
+        if code == scip_blood.lex.LPAREN {
+            let close = t.items[i].mate ?? return Parsed { ty: unknown(), next: i + 1 }
+            let items = parse_group(t, i, close)
+            // `(A -> B)` only groups; one parenthesised type before an arrow is a parameter list.
+            if items.len() == 1 && !t.is_punct(close + 1, scip_blood.lex.ARROW) {
+                return Parsed { ty: items[0].clone(), next: close + 1 }
+            }
+            return Parsed { ty: Ty { head: .Tuple, args: items }, next: close + 1 }
+        }
+        if code == scip_blood.lex.LBRACKET {
+            let close = t.items[i].mate ?? return Parsed { ty: unknown(), next: i + 1 }
+            let elem = parse(t, i + 1)
+            return Parsed { ty: Ty { head: .List, args: [elem.ty.clone()] }, next: close + 1 }
+        }
+        if code == scip_blood.lex.OR { return Parsed { ty: Ty { head: .Tuple }, next: i + 1 } }
+        if code == scip_blood.lex.PIPE {
+            let close = i + 1
+            while close < t.items.len() && !t.is_punct(close, scip_blood.lex.PIPE) { close = t.after(close) }
+            return Parsed { ty: Ty { head: .Tuple, args: parse_group(t, i, close) }, next: close + 1 }
+        }
+        return Parsed { ty: unknown(), next: i + 1 }
+    }
+    // The `32` of `simd<u8, 32>`.
+    if t.items[i].kind is .Number { return Parsed { ty: named(t.name(i)), next: i + 1 } }
+    if !t.is_ident(i) { return Parsed { ty: unknown(), next: i + 1 } }
+    if t.at(i) == "fn" && t.is_punct(i + 1, scip_blood.lex.LPAREN) {
+        let close = t.items[i + 1].mate ?? return Parsed { ty: unknown(), next: i + 2 }
+        let args = parse_group(t, i + 1, close)
+        if t.is_punct(close + 1, scip_blood.lex.ARROW) {
+            let ret = parse(t, close + 2)
+            args.push(ret.ty.clone())
+            return Parsed { ty: Ty { head: .Fn, args }, next: ret.next }
+        }
+        args.push(Ty { head: .Tuple })
+        return Parsed { ty: Ty { head: .Fn, args }, next: close + 1 }
+    }
+    let name = t.name(i)
+    i += 1
+    while t.is_punct(i, scip_blood.lex.DOT) && t.is_ident(i + 1) {
+        name.push(".")
+        name.push(t.name(i + 1))
+        i += 2
+    }
+    let args: Vec<Ty> = []
+    if t.is_punct(i, scip_blood.lex.LT) {
+        i += 1
+        while i < t.items.len() && !t.is_punct(i, scip_blood.lex.GT) {
+            if t.is_punct(i, scip_blood.lex.COMMA) {
+                i += 1
+                continue
+            }
+            let p = parse(t, i)
+            i = std.num.max(p.next, i + 1)
+            args.push(p.ty.clone())
+        }
+        i += 1
+    }
+    let head: Head = if name == "buf" { .List } else { .Name(name) }
+    Parsed { ty: Ty { head, args }, next: i }
+}
+
+/// Whether token `i` is an ownership word before a type, not a type of that name.
+priv fn is_mode(t: scip_blood.lex.Tokens, i: u64) -> bool {
+    let word = t.is_word(i, "view") || t.is_word(i, "mut") || t.is_word(i, "move") || t.is_word(i, "dyn")
+    if !word { return false }
+    t.is_ident(i + 1) || t.is_punct(i + 1, scip_blood.lex.LPAREN) || t.is_punct(i + 1, scip_blood.lex.LBRACKET)
+        || t.is_punct(i + 1, scip_blood.lex.PIPE) || t.is_punct(i + 1, scip_blood.lex.OR)
+}
+
+/// Whether every part of `t` is known.
+pub fn Ty.is_known(t: Ty) -> bool {
+    if t.head is .Unknown { return false }
+    for a in t.args {
+        if !a.is_known() { return false }
+    }
+    true
+}
+
+/// `t` as Blood writes it.
+pub fn Ty.written(t: Ty) -> str from {} {
+    let args: Vec<str> = []
+    for a in t.args { args.push(a.written()) }
+    match t.head {
+        .Fn => {
+            let result = args[args.len() - 1].clone()
+            args.truncate(args.len() - 1)
+            "(${std.text.join(args, ", ")}) -> $result"
+        }
+        .Param(p) => p.clone()
+        .Unknown => "_"
+        _ => show_with(t, args)
+    }
+}
+
+/// `t` in a compact form that tells a type parameter from a type, for tests and debugging.
+pub fn show(t: Ty) -> str from {} {
+    let args: Vec<str> = []
+    for a in t.args { args.push(show(a)) }
+    show_with(t, args)
+}
+
+priv fn show_with(t: Ty, args: Vec<str>) -> str from {} {
+    let inner = std.text.join(args, ", ")
+    match t.head {
+        .Unknown => "?"
+        .Name(n) => if args.len() == 0 { n.clone() } else { "$n<$inner>" }
+        .Param(p) => "'$p"
+        .Tuple => "($inner)"
+        .List => "[$inner]"
+        .Fn => "fn($inner)"
+    }
+}

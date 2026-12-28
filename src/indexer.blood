@@ -1,0 +1,166 @@
+/// The whole run: read the project, ask the compiler, bind every name, build the index.
+namespace scip_blood.indexer
+
+pub struct Options {
+    /// The project directory.
+    pub dir: str
+    /// The `blood` binary.
+    pub blood: str
+    /// How many `blood lsp` processes run at once.
+    pub jobs: u64
+    /// The command line, for the index's metadata.
+    pub arguments: Vec<str> = []
+}
+
+pub struct Report {
+    pub index: scip.Index
+    pub documents: u64
+    /// Occurrences written.
+    pub occurrences: u64
+    /// `path:line:col: name` for each name nothing could resolve.
+    pub unresolved: Vec<str> = []
+    /// Files that could not be read, or that the compiler does not load as part of the project.
+    pub skipped: Vec<str> = []
+}
+
+pub enum Fault {
+    /// Nothing can be indexed, and why.
+    Failed { message: str }
+}
+
+pub fn run(options: Options) -> Report needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Fault } {
+    let project = scip_blood.project.load(options.dir) catch {
+        scip_blood.project.Fault.NoManifest { dir } => fail Fault.Failed { message: "no package.blood or workspace.blood in $dir" }
+        scip_blood.project.Fault.Unreadable { path } => fail Fault.Failed { message: "could not read $path" }
+    }
+    let version = scip_blood.toolchain.version(options.blood, project.root) catch { scip_blood.toolchain.Fault.Run { message } => fail Fault.Failed { message } }
+    let units = read_units(project, false)
+    let requests: Vec<scip_blood.lsp.Request> = []
+    for i in 0..units.len() {
+        requests.push(scip_blood.lsp.Request { path: units[i].path.clone(), text: units[i].tokens.text.clone(), places: places(units[i]) })
+    }
+    let how = scip_blood.lsp.Options { blood: options.blood.clone(), root: project.root.clone(), jobs: options.jobs }
+    let replies = scip_blood.lsp.ask(requests.view_of(), how) catch { scip_blood.lsp.Fault.Server { message } => fail Fault.Failed { message } }
+    let table = scip_blood.names.Table.new()
+    for p in project.packages { table.add_package(p.name, p.version, false) }
+    let skipped: Vec<str> = []
+    for path in project.unreadable { skipped.push(relative(project.root, path)) }
+    let kept: Vec<u64> = []
+    for i in 0..units.len() {
+        if replies[i].loaded || units[i].outline.items.len() == 0 {
+            kept.push(i)
+            table.add_unit(units[i].clone())
+        } else {
+            skipped.push(relative(project.root, units[i].path))
+        }
+    }
+    check_loaded(project.root, units, replies)?
+    add_dependencies(replies, mut table)
+    let bundled = table.add_package("std", version, true)
+    scip_blood.toolchain.load(options.blood, project.root, bundled, mut table) catch { scip_blood.toolchain.Fault.Run { message } => fail Fault.Failed { message } }
+    table.resolve_types(0)
+    let ids: Vec<u64> = []
+    for k in 0..kept.len() { ids.push(k) }
+    let bound = std.tasks.par_map(ids.view_of(), |k| scip_blood.bind.read(table, k, answers(units[kept[k]], replies[kept[k]])))
+    let tool = scip.ToolInfo { name: "scip-blood", version: VERSION.clone(), arguments: options.arguments.clone() }
+    let index = scip_blood.index.build(table, ids.view_of(), bound.view_of(), project.root, tool)
+    let unresolved: Vec<str> = []
+    for k in 0..kept.len() {
+        let u = table.units[k]
+        for tok in bound[k].missing {
+            let p = u.lines.position(u.tokens.items[tok].lo)
+            unresolved.push("${relative(project.root, u.path)}:${p.line + 1}:${p.col + 1}: ${u.tokens.name(tok)}")
+        }
+    }
+    let occurrences: u64 = 0
+    for d in index.documents { occurrences += d.occurrences.len() }
+    Report { index, documents: kept.len(), occurrences, unresolved, skipped }
+}
+
+/// This tool's version, stated once more in `package.blood`.
+pub const VERSION: str = "0.1.0"
+
+priv fn relative(root: str, path: str) -> str from {} { path[root.len() + 1..path.len()].clone() }
+
+priv fn read_units(project: scip_blood.project.Project, external: bool) -> Vec<scip_blood.names.Unit> {
+    let out: Vec<scip_blood.names.Unit> = Vec.with_capacity(project.sources.len())
+    for s in project.sources { out.push(scip_blood.names.Unit.read(s.path, s.text, s.package, external)) }
+    out
+}
+
+/// Where to ask: at every identifier but the words that never name anything.
+priv fn places(u: scip_blood.names.Unit) -> Vec<scip_blood.lex.Position> {
+    let out: Vec<scip_blood.lex.Position> = []
+    for i in 0..u.tokens.items.len() {
+        if is_asked(u.tokens, i) { out.push(u.lines.position(u.tokens.items[i].lo)) }
+    }
+    out
+}
+
+const RESERVED: [str; 20] = [
+    "fn", "let", "if", "else", "match", "for", "while", "loop", "return", "break", "continue", "struct", "enum", "const", "namespace", "pub",
+    "priv", "impl", "true", "false"
+]
+
+priv fn is_asked(t: scip_blood.lex.Tokens, i: u64) -> bool {
+    if !t.is_ident(i) { return false }
+    let word = t.at(i)
+    for r in RESERVED {
+        if r == word { return false }
+    }
+    true
+}
+
+priv fn answers(u: scip_blood.names.Unit, reply: scip_blood.lsp.Reply) -> Map<u64, scip_blood.lsp.Answer> {
+    let out: Map<u64, scip_blood.lsp.Answer> = Map.new()
+    let k: u64 = 0
+    for i in 0..u.tokens.items.len() {
+        if !is_asked(u.tokens, i) { continue }
+        let a = reply.answers[k]
+        if a.target is .Some || a.hover.len() > 0 { out.insert(i, a.clone()) }
+        k += 1
+    }
+    out
+}
+
+/// Refuses a project the compiler could not load. It answers nothing then, and an index of nothing
+/// would look like a success.
+priv fn check_loaded(root: str, units: Vec<scip_blood.names.Unit>, replies: Vec<scip_blood.lsp.Reply>) fails { Fault } {
+    let declared: u64 = 0
+    let answered: u64 = 0
+    let problems: Vec<str> = []
+    for i in 0..units.len() {
+        if units[i].outline.items.len() > 0 { declared += 1 }
+        for a in replies[i].answers {
+            if a.target is .Some { answered += 1 }
+        }
+        for p in replies[i].problems { problems.push("${relative(root, p.path)}:${p.at.line + 1}:${p.at.col + 1}: ${p.message}") }
+    }
+    if declared == 0 { fail Fault.Failed { message: "no Blood declarations in $root" } }
+    if answered > 0 { return }
+    let shown = if problems.len() > 0 { std.text.join(problems, "\n") } else { "run `blood check` there to see why" }
+    fail Fault.Failed { message: "the compiler could not load the project in $root\n$shown" }
+}
+
+/// Adds the packages outside the project that an answer points into, whole.
+priv fn add_dependencies(replies: Vec<scip_blood.lsp.Reply>, mut table: scip_blood.names.Table) needs { std.sys.Fs } {
+    let tried: Map<str, bool> = Map.new()
+    for reply in replies {
+        for a in reply.answers {
+            if a.target is .Some(target) {
+                if table.unit_at.contains(target.path) || tried.contains(target.path) { continue }
+                tried.insert(target.path.clone(), true)
+                if scip_blood.project.load_package_of(target.path) is .Some(found) {
+                    let ids: Vec<u64> = []
+                    for p in found.packages { ids.push(table.add_package(p.name, p.version, true)) }
+                    for u in read_units(found, true) {
+                        if table.unit_at.contains(u.path) { continue }
+                        let next = u.clone()
+                        next.package = ids[u.package]
+                        table.add_unit(next)
+                    }
+                }
+            }
+        }
+    }
+}

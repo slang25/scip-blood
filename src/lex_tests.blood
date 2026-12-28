@@ -1,0 +1,51 @@
+namespace scip_blood.lex
+
+priv fn words(src: str) -> str {
+    let t = scan(src)
+    let out: Vec<str> = []
+    for i in 0..t.items.len() { out.push(t.at(i).to_owned()) }
+    std.text.join(out, " ")
+}
+
+test "names inside string holes are tokens" {
+    assert words(r#""hi $name and ${a.b + 1}!""#) == r#"" name { a . b + 1 } ""#
+}
+
+test "a doubled dollar is text and nested strings pair up" {
+    assert words(r#""$$x ${f("$y")}""#) == r#"" { f ( " y " ) } ""#
+    let t = scan(r#""${f("y")}" z"#)
+    let after = t.after(0)
+    assert t.is_word(after, "z")
+}
+
+test "ranges, tuple indexes and floats lex apart" {
+    assert words("0..n t.0.1 1.5e-3 0xffu8") == "0 .. n t . 0 . 1 1.5e-3 0xffu8"
+}
+
+test "raw strings, raw names and byte strings hold no holes" {
+    let src = r###"r"$a" r#type r#"q"x"# b"$b" '"' '\''"###
+    assert words(src) == src
+    assert scan("r#type").name(0) == "type"
+}
+
+test "block strings interpolate and keep single quotes" {
+    assert words("\"\"\"\n a \"q\" ${r"$x"}\n\"\"\" y") == "\"\"\" x \"\"\" y"
+}
+
+test "doc lines point at the token they precede" {
+    let t = scan("a // no\n/// yes\n@b")
+    assert t.docs.len() == 1 && t.docs[0].before == 1
+    assert t.items[1].nl
+}
+
+test "a plain string may span lines" {
+    assert words("\"abc\n$$x\" next") == "\" x \" next"
+}
+
+test "positions convert both ways" {
+    let lines = Lines.of("ab\nc\n")
+    let p = lines.position(4)
+    assert p.line == 1 && p.col == 1
+    assert lines.offset(1, 1) == 4
+    assert lines.offset(9, 9) == 5
+}

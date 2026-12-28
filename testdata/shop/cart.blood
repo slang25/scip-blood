@@ -1,0 +1,54 @@
+namespace shop.cart
+
+/// A line item.
+pub struct Line {
+    pub sku: str
+    pub qty: u64 = 1
+}
+
+/// Order status.
+@derive(Copy, Eq)
+pub enum Status {
+    Open
+    Paid { at: u64 }
+    Held(u64)
+}
+
+/// The most lines a cart holds.
+pub const MAX_LINES: u64 = 100
+
+/// Too many lines.
+pub struct TooMany { pub n: u64 }
+
+/// Adds two numbers.
+pub fn add(a: u64, b: u64) -> u64 { a + b }
+
+/// The line's total price.
+pub fn Line.total(l: Line, price: u64) -> u64 { l.qty * price }
+
+pub fn Line.new(sku: str) -> Line { Line { sku: sku.clone(), qty: 2 } }
+
+pub trait Priced {
+    fn price(x: Self) -> u64;
+}
+
+impl Priced for Line {
+    fn price(x: Line) -> u64 { x.qty * 3 }
+}
+
+pub service Greeter default Greeter.Plain { fn greet(name: str) -> str; }
+pub layer Greeter.Plain: Greeter { fn greet(name: str) -> str { "hi $name" } }
+
+pub type Percent = u64 where self <= 100
+
+/// Checks a count.
+pub fn checked(n: u64) -> u64 fails { TooMany } {
+    if n > MAX_LINES { fail TooMany { n } } else { n }
+}
+
+pub fn largest<T: std.Ord>(xs: [T], fallback: T) -> bool {
+    for x in xs {
+        if x > fallback { return true }
+    }
+    false
+}

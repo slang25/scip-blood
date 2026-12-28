@@ -1,0 +1,54 @@
+/// The `scip-blood` command.
+namespace scip_blood
+
+const ABOUT: str = "Writes a SCIP index of a Blood project"
+
+@derive(cli.Command)
+priv struct Cli {
+    @cli.Command(positional: true, value_name: "DIR", help: "the project: a directory with package.blood or workspace.blood (default: .)")
+    dir: Option<str>
+    @cli.Command(short: "o", value_name: "FILE", help: "where to write the index (default: index.scip)")
+    output: Option<str>
+    @cli.Command(value_name: "PATH", help: "the blood binary (default: blood on PATH)")
+    blood: Option<str>
+    @cli.Command(short: "j", default: "4", value_name: "N", help: "how many blood lsp processes to run at once")
+    jobs: u64
+    @cli.Command(help: "list every name that could not be resolved")
+    unresolved: bool
+    @cli.Command(short: "q", help: "print nothing but errors")
+    quiet: bool
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let parsed: Cli = cli.parse_versioned<Cli>("scip-blood", scip_blood.indexer.VERSION, args) catch { u => return cli.report(u) }
+        write_index(move parsed, args)
+    }
+}
+
+priv fn write_index(move c: Cli, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let options = scip_blood.indexer.Options {
+        dir: move c.dir ?? ".", blood: move c.blood ?? "blood", jobs: c.jobs, arguments: args.clone()
+    }
+    let report = scip_blood.indexer.run(options) catch {
+        scip_blood.indexer.Fault.Failed { message } => {
+            std.sys.Stdio.eprintln("scip-blood: $message")
+            return 1
+        }
+    }
+    let output = move c.output ?? "index.scip"
+    std.sys.Fs.write(output, report.index.encode()) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("scip-blood: could not write $output: $kind")
+            return 1
+        }
+    }
+    if c.quiet { return 0 }
+    for path in report.skipped { std.sys.Stdio.eprintln("skipped $path: unreadable, or not part of the project the compiler loads") }
+    if c.unresolved {
+        for line in report.unresolved { std.sys.Stdio.eprintln("unresolved $line") }
+    }
+    std.sys.Stdio.eprintln("$output: ${report.documents} documents, ${report.occurrences} occurrences, ${report.unresolved.len()} unresolved names")
+    0
+}

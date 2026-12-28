@@ -1,0 +1,35 @@
+namespace scip_blood.lsp
+
+test "a path survives its URI" {
+    assert uri_of("/a b/ü.blood") == "file:///a%20b/%C3%BC.blood"
+    assert path_of("file:///a%20b/%C3%BC.blood") == "/a b/ü.blood"
+}
+
+priv fn one_place() -> Vec<Request> {
+    [Request { path: "/p/a.blood", text: "x", places: [scip_blood.lex.Position { line: 0, col: 0 }] }]
+}
+
+test "answers land on the place that asked" {
+    let raw = ""
+    frame(mut raw, r#"{"id":0,"result":{}}"#)
+    frame(mut raw, r#"{"method":"textDocument/publishDiagnostics","params":{"uri":"file:///p/a.blood","diagnostics":[{"severity":1,"message":"bad","range":{"start":{"line":2,"character":3}}}]}}"#)
+    frame(mut raw, r#"{"id":1,"result":[{"name":"f"}]}"#)
+    frame(mut raw, r#"{"id":2,"result":{"uri":"file:///p/b.blood","range":{"start":{"line":4,"character":5}}}}"#)
+    frame(mut raw, r#"{"id":3,"result":null}"#)
+    frame(mut raw, r#"{"id":4,"result":null}"#)
+    let files = one_place()
+    let replies = read_replies(raw, files.view_of()) ?? []
+    assert replies.len() == 1
+    assert replies[0].loaded
+    assert replies[0].problems[0].message == "bad"
+    let target = replies[0].answers[0].target ?? Target { path: "", at: scip_blood.lex.Position { line: 0, col: 0 } }
+    assert target.path == "/p/b.blood" && target.at.line == 4 && target.at.col == 5
+}
+
+test "a server that stops early is an error, not an empty answer" {
+    let raw = ""
+    frame(mut raw, r#"{"id":0,"result":{}}"#)
+    let files = one_place()
+    assert read_replies(raw, files.view_of()) is .None
+    assert read_replies("Content-Length: 50\r\n\r\n{}", files.view_of()) is .None
+}
