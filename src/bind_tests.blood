@@ -1,0 +1,111 @@
+namespace scip_blood.bind
+
+/// What the tests need of the standard library.
+const STD: str = """
+namespace std
+@prelude
+pub enum Option<T> { None, Some { value: T } }
+@prelude
+pub enum Result<T, E> { Ok { value: T }, Err { error: E } }
+pub fn Vec.push<T>(mut v: Vec<T>, x: T) {}
+pub struct Vec<T> {}
+"""
+
+/// What every test body can use.
+const SHOP: str = """
+namespace a
+pub struct Line { sku: str, qty: u64 }
+pub enum Status { Open, Paid { at: u64 }, Held(Why) }
+pub enum Why { Lost, Late { days: u64 } }
+pub struct Broken { code: u64 }
+pub struct Page { size: u64 = 10, status: Status = .Open }
+pub struct Pair<A, B> { left: A, right: B }
+pub trait Priced { fn price(x: Self) -> u64; fn free() -> Self; }
+fn first(n: u64) -> Option<Line> { .None }
+fn load(n: u64) -> Line fails { Broken } { Line { sku: "", qty: n } }
+fn each<T>(xs: [T], keep: T -> bool) -> [T] { xs }
+fn list(from: u64, page: Page) {}
+fn begin(holes: u64, bytes: u64) -> Builder { Builder {} }
+struct Builder {}
+fn Builder.finish(b: Builder) -> Line { load(1) }
+
+"""
+
+/// What each name of `words` in `body` is, in order, when the compiler answers nothing: the scopes
+/// and the types alone must find it. A local is `:` and the line of `body` that introduces it.
+priv fn uses(body: str, words: Vec<str>) -> str {
+    let table = scip_blood.names.Table.new()
+    let shop = table.add_package("shop", "1", false)
+    let bundled = table.add_package("std", "1", true)
+    table.add_unit(scip_blood.names.Unit.read("/a.blood", SHOP.clone().concat(body), shop, false))
+    table.add_unit(scip_blood.names.Unit.read("/std.blood", STD, bundled, true))
+    table.resolve_types(0)
+    let u = table.units[0]
+    let start = u.lines.position(SHOP.len()).line
+    let found = read(table, 0, Map.new())
+    let by_tok: Map<u64, str> = Map.new()
+    for m in found.marks {
+        let name: str = match m.means {
+            .Decl(r) => {
+                let segments = table.symbol_of(r).split("/")
+                segments[segments.len() - 1].clone()
+            }
+            .Namespace { path, .. } => "$path/"
+            .Local(tok) => ":${u.lines.position(u.tokens.items[tok].lo).line - start}"
+        }
+        let have = by_tok.get(m.tok) ?? ""
+        by_tok.insert(m.tok, if have == "" { name } else { "$have & $name" })
+    }
+    for tok in found.missing { by_tok.insert(tok, "missing") }
+    let out: Vec<str> = []
+    for i in 0..u.tokens.items.len() {
+        if u.tokens.is_ident(i) && u.tokens.items[i].lo >= SHOP.len() && words.contains(u.tokens.name(i)) { out.push(by_tok.get(i) ?? "-") }
+    }
+    std.text.join(out, " ")
+}
+
+test "a later binding hides an earlier one until its block ends" {
+    assert uses("fn f(n: u64) -> u64 {\n let n = n + 1\n {\n  let n = 2\n  n\n }\n n\n}", ["n"]) == "f().(n) :1 f().(n) :3 :3 :1"
+}
+
+test "the wanted type decides a bare variant, also inside another's payload" {
+    assert uses("fn f() -> Option<Status> { .Some(.Held(.Late { days: 1 })) }", ["Some", "Held", "Late", "days"]) == "Option#Some# Status#Held# Why#Late# Why#Late#days."
+    assert uses("fn f(s: Status) -> bool { s == .Open && s is .Paid { at } && at > 1 }", ["Open", "Paid", "at"]) == "Status#Open# Status#Paid# Status#Paid#at. & :0 :0"
+    assert uses("fn f(n: u64) -> u64 {\n let at = loop { if n > 1 { break first(n) } }\n at is .Some(l) && l.qty > 1\n}", ["Some", "l", "qty"]) == "Option#Some# :2 :2 Line#qty."
+}
+
+test "a guard's body is not the pattern's payload" {
+    assert uses("fn f(s: Status) { for n in [1] { if s is .Open { continue }\n n } }", ["Open", "continue", "n"]) == ":0 Status#Open# - :0"
+}
+
+test "labels name parameters, and fields of a last options parameter" {
+    assert uses("fn f(n: u64) { list(from: n, size: 2, status: .Open) }", ["from", "size", "status", "Open"]) == "list().(from) Page#size. Page#status. Status#Open#"
+}
+
+test "commas in type arguments and closures do not split a call" {
+    assert uses("fn f(out: Vec<Pair<u64, str>>) { out.push(Pair<u64, str> { left: 1, right: \"\" }) }", ["left", "right"]) == "Pair#left. Pair#right."
+    assert uses("fn f(ls: [Line]) -> [Line] { each(ls) { l => l.qty > 1 } }", ["l", "qty"]) == ":0 :0 Line#qty."
+    assert uses("fn f(ls: [Line]) -> [Line] { each(ls, |l| l.qty > 1) }", ["l", "qty"]) == ":0 :0 Line#qty."
+}
+
+test "a failure is dropped by `?` and kept by a bare `try`" {
+    assert uses("fn f() fails { Broken } { load(1)?.qty }", ["qty"]) == "Line#qty."
+    assert uses("fn f() -> bool { let r = try { load(1)? }\n r is .Ok(l) && l.qty > 1 }", ["Ok", "qty"]) == "Result#Ok# Line#qty."
+    assert uses("fn f() -> Option<u64> { try { load(1)?\n .None } catch { Broken { code } => .Some(code) } }", ["None", "Some", "code"]) == "Option#None# Broken#code. & :1 Option#Some# :1"
+}
+
+test "a type parameter has the operations of its bounds" {
+    assert uses("fn f<T: Priced>(x: T) -> u64 { let y = T.free()\n x.price() + y.price() }", ["T", "free", "price"]) == "f().[T] f().[T] f().[T] Priced#free(). Priced#price(). Priced#price()."
+}
+
+test "a tagged string calls its namespace, and its holes are read" {
+    assert uses("fn f(n: u64) -> u64 { a\"<$$n>\".qty }", ["a", "n", "qty"]) == "f().(n) a/ f().(n) Line#qty."
+}
+
+test "a layer's parameters are in scope in its operations" {
+    assert uses("service Clock { fn now() -> u64; }\nlayer Clock.Fixed(at: u64): Clock { fn now() -> u64 { at } }", ["at"]) == "Clock#Fixed#(at) Clock#Fixed#(at)"
+}
+
+test "a name nothing declares is reported, not guessed" {
+    assert uses("fn f(l: Line) { l.weight\n nowhere(1)\n let x = .Open }", ["weight", "nowhere", "Open"]) == "missing missing missing"
+}

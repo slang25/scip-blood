@@ -1,0 +1,104 @@
+/// The whole indexer, on the project in `testdata/shop`, with the `blood` on the path.
+///
+/// `testdata/shop.snapshot` holds what it should find. After a change that means to alter it, run
+/// the tests with `UPDATE_SNAPSHOT=1` and review the difference.
+namespace scip_blood.indexer
+
+const SNAPSHOT: str = "testdata/shop.snapshot"
+
+/// `symbol` without what every symbol has in common, and without a version that changes with the
+/// toolchain.
+priv fn short(symbol: str) -> str {
+    if symbol.starts_with("local ") { return symbol.clone() }
+    let words = symbol.split(" ")
+    "${words[2]} ${std.text.join(words.view_of()[4..words.len()].to_vec(), " ")}"
+}
+
+/// Each source line with its occurrences under it, then what the index says of each symbol.
+priv fn snapshot(doc: scip.Document, text: str) -> str {
+    let under: Map<i32, str> = Map.new()
+    for o in doc.occurrences {
+        if o.typed_range is .Some(.SingleLineRange(at)) {
+            let role = if o.symbol_roles % 2 == 1 { "definition" } else { "reference" }
+            let have = under.get(at.line) ?? ""
+            have.push("//${" ".repeat(at.start_character.to_u64())}${"^".repeat((at.end_character - at.start_character).to_u64())} $role ${short(o.symbol)}\n")
+            under.insert(at.line, have)
+        }
+    }
+    let out = "== ${doc.relative_path}\n"
+    let line: i32 = 0
+    for source in text.lines() {
+        out.push(if source == "" { "\n" } else { "  $source\n" })
+        out.push(under.get(line) ?? "")
+        line += 1
+    }
+    out.push("\n")
+    out.push(described(doc.symbols))
+    out.clone()
+}
+
+priv fn kind_name(kind: scip.SymbolInformation_Kind) -> str {
+    let words = "$kind".split(".")
+    words[words.len() - 1].clone()
+}
+
+priv fn described(symbols: Vec<scip.SymbolInformation>) -> str {
+    let out = ""
+    for s in symbols {
+        out.push("${short(s.symbol)}\n    ${kind_name(s.kind)} ${s.display_name}")
+        if s.signature_documentation is .Some(sig) { out.push(": ${sig.text.replace("\n", "\n    ")}") }
+        out.push("\n")
+        for r in s.relationships {
+            let kind = if r.is_implementation { "implements" } else if r.is_type_definition { "typed as" } else { "related to" }
+            out.push("    $kind ${short(r.symbol)}\n")
+        }
+        for doc in s.documentation { out.push("    > $doc\n") }
+    }
+    out.clone()
+}
+
+test "a project's index says what its snapshot says" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let report = run(Options { dir: "testdata/shop", blood: "blood", jobs: 2 })?
+        let unresolved = report.unresolved.clone()
+        assert unresolved == []
+        assert report.skipped.len() == 0
+        let out = ""
+        for doc in report.index.documents {
+            let text = std.sys.Fs.read_text("testdata/shop/${doc.relative_path}")?
+            out.push(snapshot(doc, text))
+            out.push("\n")
+        }
+        out.push("== outside the project\n")
+        let outside: Vec<scip.SymbolInformation> = []
+        for s in report.index.external_symbols {
+            // Only what they are: the library's own words change with the toolchain.
+            outside.push(scip.SymbolInformation { symbol: s.symbol.clone(), kind: s.kind, display_name: s.display_name.clone() })
+        }
+        out.push(described(outside))
+        if std.sys.Env.var("UPDATE_SNAPSHOT") is .Some(_) {
+            std.sys.write_text(SNAPSHOT, out)?
+            return
+        }
+        let want = std.sys.Fs.read_text(SNAPSHOT)?.split("\n")
+        let got = out.split("\n")
+        for i in 0..std.num.max(want.len(), got.len()) {
+            let have = "${i + 1}: ${got.get(i) ?? "(the end)"}"
+            assert have == "${i + 1}: ${want.get(i) ?? "(the end)"}"
+        }
+    }
+}
+
+test "a directory without a manifest is refused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let got = try { run(Options { dir: "testdata", blood: "blood", jobs: 1 })? }
+        assert got is .Err(Fault.Failed { message }) && message.starts_with("no package.blood")
+    }
+}
+
+test "a project that does not load is refused with the compiler's reason" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let got = try { run(Options { dir: "testdata/broken", blood: "blood", jobs: 1 })? }
+        assert got is .Err(Fault.Failed { message }) && message.contains("broken.blood:4:")
+    }
+}

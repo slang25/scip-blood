@@ -1,0 +1,71 @@
+namespace scip_blood.outline
+
+priv fn show_field(f: Field) -> str { "${f.name}: ${scip_blood.types.show(f.ty)}" }
+
+priv fn show_fields(fields: Vec<Field>) -> str {
+    let out: Vec<str> = []
+    for f in fields { out.push(show_field(f)) }
+    std.text.join(out, ", ")
+}
+
+/// One line per item, members in braces, operations indented.
+priv fn show_items(t: scip_blood.lex.Tokens, items: Vec<Item>, indent: str) -> str {
+    let out = ""
+    for it in items {
+        out.push("$indent${it.ns}|${it.label}")
+        if it.generics.len() > 0 {
+            let names: Vec<str> = []
+            for g in it.generics { names.push(g.name.clone()) }
+            out.push("<${std.text.join(names, ",")}>")
+        }
+        for p in it.params { out.push(" ${p.name}: ${scip_blood.types.show(p.ty)};") }
+        if !it.ty.is_unknown() { out.push(" -> ${scip_blood.types.show(it.ty)}") }
+        for i in it.implements { out.push(" impl ${scip_blood.types.show(i)}") }
+        if !it.target.is_unknown() { out.push(" for ${scip_blood.types.show(it.target)}") }
+        if it.fields.len() > 0 { out.push(" {${show_fields(it.fields)}}") }
+        for v in it.variants { out.push(" .${v.name}{${show_fields(v.fields)}}") }
+        out.push("\n")
+        out.push(show_items(t, it.ops, "  "))
+    }
+    out.clone()
+}
+
+priv fn outline_of(src: str) -> str {
+    let t = scip_blood.lex.scan(src)
+    show_items(t, read(t).items, "")
+}
+
+test "structs and enums carry their members" {
+    assert outline_of("namespace a.b\npub struct P<T> {\n  pub x: u64 = f(1, 2)\n  @k(z: 1) y: Vec<T>, z: str\n}") == "a.b|P<T> {x: u64, y: Vec<T>, z: str}\n"
+    assert outline_of("enum E { A, B { at: u64 }\n C(u64, str)\n priv D }") == "|E .A{} .B{at: u64} .C{: u64, : str} .D{}\n"
+}
+
+test "functions carry parameters, results and clauses" {
+    assert outline_of("fn P.go<T: Ord + Eq, E>(mut p: P<T>, f: T -> bool fails E, n: u64 = g(1)) -> Vec<T> from {} needs { Fs } fails E { 1 }\nfn h() {}") == "|P.go<T,E> p: P<T>; f: fn(T, bool); n: u64; -> Vec<T>\n|h -> ()\n"
+    assert outline_of("@inline\npub fn len(xs: [u8]) -> u64 = @intrinsic(\"slice_len\")\nconst N: u64 = 3\nconst M: u64 = 4") == "|len xs: [u8]; -> u64\n|N -> u64\n|M -> u64\n"
+}
+
+test "a parameter named like a clause ends a condition" {
+    let t = scip_blood.lex.scan("fn f(d: [u8], from: u64) -> u64 requires 1 <= d.len - from { from }\nfn g() -> A from {} { a }")
+    let o = read(t)
+    assert signature(t, o.items[0]) == "fn f(d: [u8], from: u64) -> u64 requires 1 <= d.len - from"
+    assert signature(t, o.items[1]) == "fn g() -> A from {}"
+}
+
+test "traits, services, layers and impls carry operations" {
+    assert outline_of("trait Priced { fn price(x: Self) -> u64;\n fn free() -> bool { true } }") == "|Priced\n  |price x: Self; -> u64\n  |free -> bool\n"
+    assert outline_of("impl<T: Eq> Priced for Box<T> { fn price(x: Box<T>) -> u64 { 1 } }") == "|<T> impl Priced for Box<T>\n  |price x: Box<T>; -> u64\n"
+    assert outline_of("shareable extern service Fs default Fs.Live { fn a() -> u8\n fn b() }\nlayer Fs.Live(x: u64): Fs, Io needs { C } { let n: u64 = x\n fn a() -> u8 { 1 }\n .. }\nlayer Host = { A, B }\nbundle Q = { A }") == "|Fs\n  |a -> u8\n  |b -> ()\n|Fs.Live x: u64; impl Fs impl Io\n  |a -> u8\n|Host\n|Q\n"
+}
+
+test "tests, refinements and namespaces" {
+    assert outline_of("namespace a;\ntest \"x is 1\" (seed: u64) { assert true }\ntype Pct = u64 where self <= 100\nnamespace b\nstruct S {}") == "a|x is 1 seed: u64; -> ()\na|Pct -> u64\nb|S\n"
+}
+
+test "signatures leave out attributes and bodies, and docs join" {
+    let t = scip_blood.lex.scan("/// One.\n///\n/// Two.\n@inline(never)\npub fn f(a: u64) -> u64 { a }\n@derive(Eq)\npub struct S { a: u64 }")
+    let o = read(t)
+    assert signature(t, o.items[0]) == "pub fn f(a: u64) -> u64"
+    assert o.items[0].doc == "One.\n\nTwo."
+    assert signature(t, o.items[1]) == "pub struct S"
+}

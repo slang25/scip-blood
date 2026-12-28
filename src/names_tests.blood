@@ -1,0 +1,51 @@
+namespace scip_blood.names
+
+priv fn table_of(files: [str]) -> Table {
+    let t = Table {}
+    let pkg = t.add_package("shop", "0.1.0", false)
+    for src in files { t.add_unit(Unit.read("a.blood", src, pkg, false)) }
+    t.resolve_types(0)
+    t
+}
+
+test "descriptors escape what an identifier cannot hold" {
+    assert scip_blood.symbol.escape("total") == "total"
+    assert scip_blood.symbol.escape("a b`c") == "`a b``c`"
+    assert scip_blood.symbol.prefix("my pkg", "") == "scip-blood blood my  pkg . "
+}
+
+test "symbols follow the declared path" {
+    let t = table_of(["namespace shop.cart\nstruct Line {}\nfn Line.total() {}\nconst MAX: u64 = 1\nimpl Priced for Line {}\ntest \"it adds\" {}\nfn std.x.Y.go() {}"])
+    let p = "scip-blood blood shop 0.1.0 "
+    assert t.decls[0].symbol == "${p}shop/cart/Line#"
+    assert t.decls[1].symbol == "${p}shop/cart/Line#total()."
+    assert t.decls[2].symbol == "${p}shop/cart/MAX."
+    assert t.decls[3].symbol == "${p}shop/cart/impl#[Line][Priced]"
+    assert t.decls[4].symbol == "${p}shop/cart/`test it adds`()."
+    assert t.decls[5].symbol == "${p}std/x/Y#go()."
+}
+
+test "types resolve through the namespace, absolute names and the prelude" {
+    let t = table_of([
+        "namespace a\nstruct S<T> { x: Row, y: b.Row, z: Opt<T>, w: Nope }\nstruct Row {}"
+        "namespace b\npub struct Row {}\n@prelude\npub enum Opt<T> { No, Yes { v: T } }"
+    ])
+    let f = t.decls[0].item.fields
+    assert scip_blood.types.show(f[0].ty) == "a.Row"
+    assert scip_blood.types.show(f[1].ty) == "b.Row"
+    assert scip_blood.types.show(f[2].ty) == "b.Opt<'T>"
+    assert f[3].ty.is_unknown()
+}
+
+test "Self is the impl target, or a companion's owner" {
+    let t = table_of(["namespace a\nstruct S {}\nimpl Eq for S { fn eq(x: Self) -> bool { true } }\nfn S.new() -> Self { S {} }"])
+    assert scip_blood.types.show(t.decls[1].item.ops[0].params[0].ty) == "a.S"
+    assert scip_blood.types.show(t.decls[2].item.ty) == "a.S"
+}
+
+test "repeated names stay apart" {
+    let t = table_of(["namespace a\ntest \"x\" {}\ntest \"x\" {}\npriv struct S {}", "namespace a\npriv struct S {}"])
+    assert t.decls[1].symbol.ends_with("a/`test x`(+1).")
+    assert t.decls[2].symbol.ends_with("a/S#")
+    assert t.decls[3].symbol.ends_with("a/S+1#")
+}

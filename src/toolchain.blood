@@ -1,0 +1,129 @@
+/// The declarations that ship with the compiler, read from the compiler itself.
+///
+/// `blood map` lists every public signature and `blood show` prints the source of the types, so
+/// `std` needs no files on disk and always matches the toolchain that checks the project.
+namespace scip_blood.toolchain
+
+/// Why the toolchain could not be read.
+pub enum Fault {
+    Run { message: str }
+}
+
+/// The namespaces every project sees without a dependency.
+const BUNDLED: [str; 3] = ["std.*", "cli.*", "bind.*"]
+
+/// The toolchain's version, `0.0.25`.
+pub fn version(blood: str, root: str) -> str needs { std.sys.Process } fails { Fault } {
+    let text = run(blood, ["--version"], root)?
+    let words = text.trim().split(" ")
+    if words.len() < 2 || words[0] != "blood" { fail Fault.Run { message: "`$blood --version` answered \"${text.trim()}\"" } }
+    words[1].clone()
+}
+
+/// Adds every bundled declaration to `table` as part of package `package`.
+pub fn load(blood: str, root: str, package: u64, mut table: scip_blood.names.Table) needs { std.sys.Process } fails { Fault } {
+    let args: Vec<str> = ["map", "--json", "--sig", "--docs"]
+    for pattern in BUNDLED { args.push(pattern.clone()) }
+    let listed = run(blood, args, root)?
+    let map = read_map(listed) catch {
+        std.json.Bad { .. } => fail Fault.Run { message: "`$blood map --json` answered something that is not its JSON" }
+    }
+    let show: Vec<str> = ["show", "--json"]
+    for name in map.shown { show.push(name.clone()) }
+    let shown = run(blood, show, root)?
+    add(map, shown, package, mut table) catch {
+        std.json.Bad { .. } => fail Fault.Run { message: "`$blood show --json` answered something that is not its JSON" }
+    }
+}
+
+/// Runs `blood` and returns what it printed. A non-zero exit still counts when it printed
+/// something, because `show` exits 2 when one name of many is missing.
+priv fn run(blood: str, args: Vec<str>, root: str) -> str needs { std.sys.Process } fails { Fault } {
+    let cmd = std.sys.command(blood)
+    cmd.args = args.clone()
+    cmd.cwd = root.clone()
+    let out = std.sys.run_bytes(cmd, 0) catch {
+        std.sys.IoError { .. } => fail Fault.Run { message: "could not run `$blood`; install Blood from https://blood-lang.org or pass --blood" }
+    }
+    let text = std.text.from_utf8_lossy(out.stdout)
+    if text.trim().len() == 0 {
+        fail Fault.Run { message: "`$blood ${args[0]}` printed nothing: ${std.text.from_utf8_lossy(out.stderr).trim()}" }
+    }
+    text
+}
+
+/// A function, a constant or an `impl` header.
+pub struct Row {
+    pub name: str
+    pub file: str
+    pub sig: str
+    pub doc: str
+}
+
+pub struct Listing {
+    pub rows: Vec<Row> = []
+    /// What to ask `blood show` for: everything with a body to read, and one declaration of every
+    /// other file, because only the source says which namespace a file is in.
+    pub shown: Vec<str> = []
+}
+
+pub fn read_map(json: str) -> Listing fails { std.json.Bad } {
+    let out = Listing {}
+    let sigs = std.json.Cursor.new(json).field("sigs")?
+    let files: Map<str, bool> = Map.new()
+    loop {
+        let row = sigs.next_elem()? ?? break
+        let name = row.field("name")?.as_str()?
+        let kind = row.field("kind")?.as_str()?
+        let file = row.str_or("file", "")?
+        if kind == "fn" || kind == "const" || kind == "impl" {
+            out.rows.push(Row { name, file, sig: row.field("sig")?.as_str()?, doc: row.str_or("doc", "")? })
+        } else {
+            files.insert(file, true)
+            out.shown.push(name)
+        }
+    }
+    for row in out.rows {
+        if row.sig.starts_with("impl") || files.contains(row.file) { continue }
+        files.insert(row.file.clone(), true)
+        out.shown.push(row.name.clone())
+    }
+    out
+}
+
+/// Adds everything in `map`, with `shown` as the source `blood show` printed.
+pub fn add(map: Listing, shown: str, package: u64, mut table: scip_blood.names.Table) fails { std.json.Bad } {
+    let namespaces: Map<str, str> = Map.new()
+    let items = std.json.Cursor.new(shown).field("items")?
+    loop {
+        let row = items.next_elem()? ?? break
+        let tokens = scip_blood.lex.scan(row.field("text")?.as_str()?)
+        for item in scip_blood.outline.read(tokens).items {
+            namespaces.insert(row.str_or("file", "")?, item.ns.clone())
+            // A function shown for its namespace is added from its row, with the rest.
+            if item.kind is .Fn | .Const | .Impl { continue }
+            table.add_decl(.None, package, true, item, scip_blood.outline.signature(tokens, item))
+        }
+    }
+    for row in map.rows { add_row(row, namespaces.get(row.file) ?? lowercase_prefix(row.name), package, mut table) }
+}
+
+/// `row.name` is what the row binds, whether its signature writes that or a bare label. `ns` is the
+/// namespace its types are written in.
+priv fn add_row(row: Row, ns: str, package: u64, mut table: scip_blood.names.Table) {
+    let read = scip_blood.outline.read(scip_blood.lex.scan(row.sig))
+    if read.items.len() != 1 { return }
+    let item = read.items[0].clone()
+    item.doc = row.doc.trim()
+    item.ns = ns.clone()
+    if !(item.kind is .Impl) { item.label = row.name.clone() }
+    table.add_decl(.None, package, true, item, row.sig)
+}
+
+/// The leading namespace of a full name: `std.sys` for `std.sys.IoChild.wait`.
+priv fn lowercase_prefix(name: str) -> str from {} {
+    let segments = name.split(".")
+    let n: u64 = 0
+    while n + 1 < segments.len() && !scip_blood.symbol.starts_upper(segments[n]) { n += 1 }
+    scip_blood.names.join_path(segments.view_of()[0..n])
+}

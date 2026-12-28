@@ -1,0 +1,352 @@
+/// Builds the SCIP index from what `scip_blood.bind` found.
+namespace scip_blood.index
+
+/// The symbols one document or the whole index still has to describe.
+priv struct Described {
+    priv seen: Map<str, bool> = Map.new()
+    priv infos: Vec<scip.SymbolInformation> = []
+}
+
+/// Traits and services by the type or layer that implements them: by index.
+priv struct Implemented { priv by: Map<u64, Vec<u64>> = Map.new() }
+
+const LANGUAGE: str = "blood"
+
+/// `bindings[i]` belongs to `units[i]`. `root` is absolute and every unit is under it.
+pub fn build(
+    table: scip_blood.names.Table, units: [u64], bindings: [scip_blood.bind.Bindings], root: str, tool: scip.ToolInfo,
+) -> scip.Index from {} {
+    let implemented = implementations(table)
+    let external = Described {}
+    let documents: Vec<scip.Document> = Vec.with_capacity(units.len())
+    for i in 0..units.len() { documents.push(document(table, units[i], bindings[i], root, implemented, mut external)) }
+    external.infos.sort_by { a, b => std.Ord.cmp(a.symbol, b.symbol) }
+    scip.Index {
+        metadata: .Some(scip.Metadata {
+            tool_info: .Some(tool.clone())
+            project_root: scip_blood.lsp.uri_of(root)
+            text_document_encoding: .Utf8
+        })
+        documents
+        external_symbols: external.infos.clone()
+    }
+}
+
+priv fn implementations(table: scip_blood.names.Table) -> Implemented {
+    let out = Implemented {}
+    let scope = scip_blood.names.Scope {}
+    for i in 0..table.decls.len() {
+        let d = table.decls[i]
+        // The standard library's own implementations are its index's business.
+        if d.external { continue }
+        let owner: Option<u64> = if d.item.kind is .Impl {
+            table.decl_of(d.item.target, table.scope_of(d))
+        } else if d.item.kind is .Layer { .Some(i) } else { .None }
+        if owner is .Some(o) {
+            for of in d.item.implements {
+                if table.decl_of(of, scope) is .Some(t) {
+                    let rows: Vec<u64> = if out.by.get_view(o) is .Some(have) { have.to_owned() } else { [] }
+                    if !rows.contains(t) { rows.push(t) }
+                    out.by.insert(o, rows)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv struct Site {
+    priv tok: u64
+    priv symbol: str
+    priv def: bool
+    priv means: scip_blood.bind.Meaning
+}
+
+priv fn document(
+    table: scip_blood.names.Table, unit: u64, found: scip_blood.bind.Bindings, root: str, implemented: Implemented, mut external: Described,
+) -> scip.Document {
+    let u = table.units[unit]
+    let sites = sites_of(table, found)
+    let own = Described {}
+    let occurrences: Vec<scip.Occurrence> = Vec.with_capacity(sites.len())
+    for i in 0..sites.len() {
+        let s = sites[i]
+        if i > 0 && sites[i - 1].tok == s.tok && sites[i - 1].symbol == s.symbol { continue }
+        let last = if u.tokens.items[s.tok].kind is .StrOpen { u.tokens.items[s.tok].mate ?? s.tok } else { s.tok }
+        let o = scip.Occurrence { typed_range: .Some(range_of(u, s.tok, last)), symbol: s.symbol.clone() }
+        if s.def {
+            o.symbol_roles = scip.SymbolRole.Definition.to_i32()
+            if s.means is .Decl(r) {
+                if r.op is .None && r.part is .Whole && table.decls[r.decl].item.kind is .Test { o.symbol_roles += scip.SymbolRole.Test.to_i32() }
+                if extent_of(table, r) is .Some((first, end)) { o.typed_enclosing_range = .Some(enclosing_of(u, first, end)) }
+            }
+        }
+        occurrences.push(o)
+        describe(table, u, found, s, implemented, mut own, mut external)
+    }
+    scip.Document {
+        language: LANGUAGE.clone()
+        relative_path: u.path[root.len() + 1..u.path.len()].clone()
+        occurrences
+        symbols: own.infos.clone()
+        position_encoding: .UTF8CodeUnitOffsetFromLineStart
+    }
+}
+
+/// The occurrences in reading order, a definition ahead of a reference at the same place, with
+/// locals numbered by where they are introduced.
+priv fn sites_of(table: scip_blood.names.Table, found: scip_blood.bind.Bindings) -> Vec<Site> {
+    let binders: Vec<u64> = []
+    for m in found.marks {
+        if m.means is .Local(tok) { binders.push(tok) }
+    }
+    binders.sort()
+    let numbers: Map<u64, u64> = Map.new()
+    for tok in binders {
+        if !numbers.contains(tok) { numbers.insert(tok, numbers.len()) }
+    }
+    let out: Vec<Site> = Vec.with_capacity(found.marks.len())
+    for m in found.marks {
+        let symbol: str = match m.means {
+            .Decl(r) => table.symbol_of(r)
+            .Namespace { path, package } => table.namespace_symbol(path, package)
+            .Local(tok) => "local ${numbers.get(tok) ?? 0}"
+        }
+        out.push(Site { tok: m.tok, symbol, def: m.def, means: m.means.clone() })
+    }
+    // `false` sorts first, and a definition should.
+    out.sort_by { a, b => std.Ord.cmp(a.tok, b.tok).then_with(|| std.Ord.cmp(a.symbol, b.symbol)).then_with(|| std.Ord.cmp(!a.def, !b.def)) }
+    out
+}
+
+/// Adds what is known about the symbol at `s`: to its document where it is defined, and to the
+/// index's external symbols when it is defined outside the project.
+priv fn describe(
+    table: scip_blood.names.Table, u: scip_blood.names.Unit, found: scip_blood.bind.Bindings, s: Site, implemented: Implemented,
+    mut own: Described, mut external: Described,
+) {
+    match s.means {
+        .Decl(r) => if table.decls[r.decl].external {
+            describe_external(table, r, mut external)
+        } else if s.def && own.first(s.symbol) {
+            own.infos.push(declared(table, r, implemented, mut external))
+        }
+        .Namespace { path, package } => {
+            let info = scip.SymbolInformation { symbol: s.symbol.clone(), kind: .Namespace, display_name: path.clone() }
+            if s.def {
+                for ns in u.outline.namespaces {
+                    if ns.path == path && ns.doc.len() > 0 { info.documentation.push(ns.doc.clone()) }
+                }
+                if own.first(s.symbol) { own.infos.push(info) }
+            } else if table.is_external(package) || !table.declares_namespace(path) {
+                if external.first(s.symbol) { external.infos.push(info) }
+            }
+        }
+        .Local(tok) => {
+            if !own.first(s.symbol) { return }
+            let name = u.tokens.name(tok)
+            let info = scip.SymbolInformation { symbol: s.symbol.clone(), kind: .Variable, display_name: name.clone() }
+            if found.locals.get_view(tok) is .Some(ty) {
+                if ty.is_known() { info.signature_documentation = .Some(scip.Signature { language: LANGUAGE.clone(), text: "$name: ${ty.written()}" }) }
+                info.relationships = typed_as(table, ty, mut external)
+            }
+            own.infos.push(info)
+        }
+    }
+}
+
+/// A relationship needs its target described somewhere in the index.
+priv fn relate_to(table: scip_blood.names.Table, r: scip_blood.names.Ref, mut external: Described) {
+    if table.decls[r.decl].external { describe_external(table, r, mut external) }
+}
+
+/// Describes a declaration outside the project once. Its own relationships are left to its own
+/// index, so describing one symbol never pulls in the whole library.
+priv fn describe_external(table: scip_blood.names.Table, r: scip_blood.names.Ref, mut external: Described) {
+    if !external.first(table.symbol_of(r)) { return }
+    let unused = Described {}
+    let info = declared(table, r, Implemented {}, mut unused)
+    info.relationships = []
+    external.infos.push(info)
+}
+
+/// Whether `symbol` is new here, noting it.
+priv fn Described.first(mut d: Described, symbol: str) -> bool {
+    if d.seen.contains(symbol) { return false }
+    d.seen.insert(symbol.clone(), true)
+    true
+}
+
+priv fn typed_as(table: scip_blood.names.Table, ty: scip_blood.types.Ty, mut external: Described) -> Vec<scip.Relationship> {
+    match table.decl_of(ty, scip_blood.names.Scope {}) {
+        .Some(d) => {
+            relate_to(table, scip_blood.names.Ref { decl: d }, mut external)
+            [scip.Relationship { symbol: table.decls[d].symbol.clone(), is_type_definition: true }]
+        }
+        .None => []
+    }
+}
+
+priv fn declared(table: scip_blood.names.Table, r: scip_blood.names.Ref, implemented: Implemented, mut external: Described) -> scip.SymbolInformation {
+    let it = table.item_of(r)
+    let d = table.decls[r.decl]
+    let info = scip.SymbolInformation { symbol: table.symbol_of(r), kind: kind_of(table, r) }
+    let doc = ""
+    let text = ""
+    match r.part {
+        .Whole => {
+            doc = it.doc.clone()
+            text = if r.op is .None { d.signature.clone() } else if d.unit is .Some(unit) { scip_blood.outline.signature(table.units[unit].tokens, it) } else { "" }
+            info.display_name = last_segment(it.label)
+            info.relationships = related(table, r, implemented, mut external)
+        }
+        .Param(i) => {
+            info.display_name = it.params[i].name.clone()
+            text = "${it.params[i].name}: ${it.params[i].ty.written()}"
+            info.relationships = typed_as(table, it.params[i].ty, mut external)
+        }
+        .Generic(i) => info.display_name = it.generics[i].name.clone()
+        .Variant(i) => {
+            let v = it.variants[i]
+            info.display_name = v.name.clone()
+            doc = v.doc.clone()
+            text = source(table, d, v.first, v.last)
+        }
+        .Field(i) => {
+            let f = it.fields[i]
+            info.display_name = f.name.clone()
+            doc = f.doc.clone()
+            text = field_text(table, d, f)
+            info.relationships = typed_as(table, f.ty, mut external)
+        }
+        .Payload { variant, field } => {
+            let f = it.variants[variant].fields[field]
+            info.display_name = f.name.clone()
+            doc = f.doc.clone()
+            text = field_text(table, d, f)
+            info.relationships = typed_as(table, f.ty, mut external)
+        }
+    }
+    if doc.len() > 0 { info.documentation = [doc] }
+    if text.len() > 0 { info.signature_documentation = .Some(scip.Signature { language: LANGUAGE.clone(), text }) }
+    info
+}
+
+priv fn field_text(table: scip_blood.names.Table, d: scip_blood.names.Decl, f: scip_blood.outline.Field) -> str {
+    let written = source(table, d, f.first, f.last)
+    if written.len() > 0 { written } else { "${f.name}: ${f.ty.written()}" }
+}
+
+/// Tokens `first` to `last` of the file `d` is in, or `""` when there is no file.
+priv fn source(table: scip_blood.names.Table, d: scip_blood.names.Decl, first: u64, last: u64) -> str from {} {
+    let unit = d.unit ?? return ""
+    let t = table.units[unit].tokens
+    t.text[t.items[first].lo..t.items[last].hi].clone()
+}
+
+/// What the declaration at `r` implements: a type its traits, and an operation the one it answers.
+priv fn related(table: scip_blood.names.Table, r: scip_blood.names.Ref, implemented: Implemented, mut external: Described) -> Vec<scip.Relationship> {
+    let out: Vec<scip.Relationship> = []
+    let d = table.decls[r.decl]
+    let op = r.op ?? {
+        if implemented.by.get_view(r.decl) is .Some(rows) {
+            for of in rows {
+                let target = scip_blood.names.Ref { decl: of }
+                relate_to(table, target, mut external)
+                out.push(scip.Relationship { symbol: table.symbol_of(target), is_implementation: true })
+            }
+        }
+        return out
+    }
+    if !(d.item.kind is .Impl | .Layer) { return out }
+    for of in d.item.implements {
+        if table.decl_of(of, scip_blood.names.Scope {}) is .Some(t) {
+            if table.op_index(t, d.item.ops[op].label) is .Some(k) {
+                let target = scip_blood.names.Ref { decl: t, op: .Some(k) }
+                relate_to(table, target, mut external)
+                out.push(scip.Relationship { symbol: table.symbol_of(target), is_implementation: true, is_reference: true })
+            }
+        }
+    }
+    out
+}
+
+priv fn kind_of(table: scip_blood.names.Table, r: scip_blood.names.Ref) -> scip.SymbolInformation_Kind {
+    let it = table.item_of(r)
+    match r.part {
+        .Param(_) => return .Parameter
+        .Generic(_) => return .TypeParameter
+        .Field(_) | .Payload { .. } => return .Field
+        .Variant(_) => return .EnumMember
+        .Whole => ()
+    }
+    let owner = table.decls[r.decl].item.kind
+    match it.kind {
+        .Fn => if r.op is .Some {
+            if owner is .Trait { .TraitMethod } else if owner is .Service { .AbstractMethod } else { .Method }
+        } else {
+            let segments = table.decls[r.decl].full.split(".")
+            let companion = segments.len() > 1 && scip_blood.symbol.starts_upper(segments[segments.len() - 2])
+            if companion { .Method } else { .Function }
+        }
+        .Const => .Constant
+        .Struct => .Struct
+        .Enum => .Enum
+        .Refined => .TypeAlias
+        .Trait => .Trait
+        .Service => .Interface
+        .Layer => .Class
+        .Bundle => .Module
+        .Impl => .Class
+        .Test => .Function
+    }
+}
+
+priv fn last_segment(label: str) -> str from {} {
+    let segments = label.split(".")
+    if label.contains(" ") { label.clone() } else { segments[segments.len() - 1].clone() }
+}
+
+// Ranges.
+
+/// The first and last token of the whole declaration at `r`.
+priv fn extent_of(table: scip_blood.names.Table, r: scip_blood.names.Ref) -> Option<(u64, u64)> {
+    let it = table.item_of(r)
+    match r.part {
+        .Whole => .Some((it.first, it.last))
+        .Field(i) => .Some((it.fields[i].first, it.fields[i].last))
+        .Variant(i) => .Some((it.variants[i].first, it.variants[i].last))
+        .Payload { variant, field } => .Some((it.variants[variant].fields[field].first, it.variants[variant].fields[field].last))
+        _ => .None
+    }
+}
+
+@derive(Copy)
+priv struct Span {
+    priv from: scip_blood.lex.Position
+    priv to: scip_blood.lex.Position
+}
+
+priv fn span_of(u: scip_blood.names.Unit, first: u64, last: u64) -> Span {
+    Span { from: u.lines.position(u.tokens.items[first].lo), to: u.lines.position(u.tokens.items[last].hi) }
+}
+
+priv fn Span.single(s: Span) -> scip.SingleLineRange {
+    scip.SingleLineRange { line: s.from.line.to_i32(), start_character: s.from.col.to_i32(), end_character: s.to.col.to_i32() }
+}
+
+priv fn Span.multi(s: Span) -> scip.MultiLineRange {
+    scip.MultiLineRange {
+        start_line: s.from.line.to_i32(), start_character: s.from.col.to_i32(), end_line: s.to.line.to_i32(), end_character: s.to.col.to_i32()
+    }
+}
+
+priv fn range_of(u: scip_blood.names.Unit, first: u64, last: u64) -> scip.Occurrence_TypedRange {
+    let s = span_of(u, first, last)
+    if s.from.line == s.to.line { .SingleLineRange(s.single()) } else { .MultiLineRange(s.multi()) }
+}
+
+priv fn enclosing_of(u: scip_blood.names.Unit, first: u64, last: u64) -> scip.Occurrence_TypedEnclosingRange {
+    let s = span_of(u, first, last)
+    if s.from.line == s.to.line { .SingleLineEnclosingRange(s.single()) } else { .MultiLineEnclosingRange(s.multi()) }
+}

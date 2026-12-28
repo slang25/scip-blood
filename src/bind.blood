@@ -1,0 +1,1883 @@
+/// What every name in a file refers to.
+///
+/// The compiler decides, through `blood lsp`, for declarations, locals and method calls. It gives no
+/// answer for a field, a variant's payload, a named argument, a type parameter, or a `std` name in
+/// a type, so those are worked out here: names by the language's lookup rules, and members from the
+/// type of the expression before them. A type this module cannot tell stays `Unknown`, and a member
+/// of an unknown type is counted in `missing` and never guessed.
+namespace scip_blood.bind
+
+pub enum Meaning {
+    Decl(scip_blood.names.Ref)
+    /// A dotted namespace of one package.
+    Namespace { path: str, package: u64 }
+    /// The token that introduces a local.
+    Local(u64)
+}
+
+pub struct Mark {
+    pub tok: u64
+    pub means: Meaning
+    pub def: bool = false
+}
+
+pub struct Bindings {
+    pub marks: Vec<Mark> = []
+    /// The type of each local, by the token that introduces it.
+    pub locals: Map<u64, scip_blood.types.Ty> = Map.new()
+    /// Members and paths nothing could resolve.
+    pub missing: Vec<u64> = []
+}
+
+/// The state of one walk through a file.
+priv struct Walk {
+    priv unit: u64
+    priv answers: Map<u64, scip_blood.lsp.Answer>
+    /// Tokens that name a declaration or a member where it is declared.
+    priv sites: Map<u64, scip_blood.names.Ref> = Map.new()
+    /// Std names by hover text, so each text is read once.
+    priv hovers: Map<str, Option<u64>> = Map.new()
+    /// The item being read.
+    priv at: Option<scip_blood.names.Ref> = .None
+    priv scope: scip_blood.names.Scope = scip_blood.names.Scope {}
+    /// What `return` answers here.
+    priv result: scip_blood.types.Ty = scip_blood.types.unknown()
+    /// The state of the innermost `loop (..)`, as a tuple.
+    priv looped: scip_blood.types.Ty = scip_blood.types.unknown()
+    /// What `break` answers here.
+    priv broken: scip_blood.types.Ty = scip_blood.types.unknown()
+    /// What the calls so far may fail with, for the `catch` around them.
+    priv raised: Vec<scip_blood.types.Ty> = []
+    /// The locals in scope, innermost last.
+    priv visible: Vec<Visible> = []
+    priv out: Bindings = Bindings {}
+}
+
+priv struct Visible {
+    priv name: str
+    priv means: Meaning
+    priv tok: u64
+}
+
+/// An expression's type and the token after it.
+priv struct Val {
+    priv ty: scip_blood.types.Ty
+    priv next: u64
+    /// Whether it is a call that may fail, so that `?` and `??` handle the failure and leave the
+    /// type alone.
+    priv fallible: bool = false
+}
+
+/// What a path or a member turned out to be, and so what a call after it calls.
+priv struct Head {
+    priv ty: scip_blood.types.Ty = scip_blood.types.unknown()
+    priv next: u64
+    /// The function to call, and the receiver when it was reached with a dot.
+    priv callee: Option<scip_blood.names.Ref> = .None
+    priv receiver: Option<scip_blood.types.Ty> = .None
+    /// The struct or variant a following `{ .. }` or `( .. )` builds.
+    priv builds: Option<scip_blood.names.Ref> = .None
+    priv binds: scip_blood.types.Binds = scip_blood.types.Binds {}
+    priv fallible: bool = false
+}
+
+/// Reads unit `unit`. `answers` holds what the compiler said, by token.
+pub fn read(table: scip_blood.names.Table, unit: u64, move answers: Map<u64, scip_blood.lsp.Answer>) -> Bindings from {} {
+    let w = Walk { unit, answers }
+    let u = table.units[unit]
+    let t = u.tokens
+    for i in 0..u.outline.items.len() {
+        let decl = u.first + i
+        note_sites(scip_blood.names.Ref { decl }, u.outline.items[i], mut w)
+        for op in 0..u.outline.items[i].ops.len() {
+            note_sites(scip_blood.names.Ref { decl, op: .Some(op) }, u.outline.items[i].ops[op], mut w)
+        }
+    }
+    for (tok, r) in w.sites.entries() {
+        w.out.marks.push(Mark { tok, means: .Decl(r), def: true })
+    }
+    for ns in u.outline.namespaces {
+        mark_owners(table, ns.path, u.package, ns.first, ns.last, mut w)
+        w.out.marks.push(Mark { tok: ns.last, means: .Namespace { path: ns.path.clone(), package: u.package }, def: true })
+    }
+    for i in 0..u.outline.items.len() { read_item(table, t, u.first + i, u.outline.items[i], mut w) }
+    move w.out
+}
+
+priv fn note_sites(at: scip_blood.names.Ref, it: scip_blood.outline.Item, mut w: Walk) {
+    if !(it.kind is .Impl) { w.sites.insert(it.name_last, at) }
+    if it.kind is .Test {
+        // A test's name is a string: its opening quote stands for it.
+        w.sites.remove(it.name_last)
+        w.sites.insert(it.name_first, at)
+    }
+    for i in 0..it.generics.len() { w.sites.insert(it.generics[i].tok, scip_blood.names.Ref { part: .Generic(i), ..at }) }
+    for i in 0..it.params.len() { w.sites.insert(it.params[i].tok, scip_blood.names.Ref { part: .Param(i), ..at }) }
+    for i in 0..it.fields.len() {
+        if it.fields[i].tok is .Some(tok) { w.sites.insert(tok, scip_blood.names.Ref { part: .Field(i), ..at }) }
+    }
+    for v in 0..it.variants.len() {
+        w.sites.insert(it.variants[v].tok, scip_blood.names.Ref { part: .Variant(v), ..at })
+        for f in 0..it.variants[v].fields.len() {
+            if it.variants[v].fields[f].tok is .Some(tok) {
+                w.sites.insert(tok, scip_blood.names.Ref { part: .Payload { variant: v, field: f }, ..at })
+            }
+        }
+    }
+}
+
+// Items.
+
+priv fn read_item(table: scip_blood.names.Table, t: scip_blood.lex.Tokens, decl: u64, it: scip_blood.outline.Item, mut w: Walk) {
+    let at = scip_blood.names.Ref { decl }
+    let d = table.decls[decl]
+    w.scope = table.scope_of(d)
+    w.visible.truncate(0)
+    w.at = .Some(at)
+    if it.name_last > it.name_first && !(it.kind is .Test | .Impl) {
+        mark_owners(table, d.full, d.package, it.name_first, it.name_last, mut w)
+    }
+    match it.kind {
+        .Fn | .Test | .Const => read_callable(table, t, at, it, mut w)
+        .Impl | .Layer | .Service | .Trait => {
+            read_types(table, t, read_lead(table, t, it, mut w), it.head_end, mut w)
+            // A layer's parameters are in scope in all its operations.
+            for k in 0..it.params.len() {
+                let tok = it.params[k].tok
+                w.out.locals.insert(tok, d.item.params[k].ty.clone())
+                w.visible.push(Visible { name: it.params[k].name.clone(), means: .Decl(scip_blood.names.Ref { decl, part: .Param(k) }), tok })
+            }
+            let i = it.head_end
+            let outer = w.scope.clone()
+            for op in 0..it.ops.len() {
+                let inner = it.ops[op]
+                // What stands between the operations: a layer's `let` state and `defer`s.
+                if i < inner.first { read_block(table, t, i + (if i == it.head_end { 1u64 } else { 0 }), inner.first, any(), mut w) }
+                w.at = .Some(scip_blood.names.Ref { decl, op: .Some(op) })
+                for g in inner.generics { w.scope.generics.push(g.name.clone()) }
+                read_callable(table, t, scip_blood.names.Ref { decl, op: .Some(op) }, inner, mut w)
+                w.scope = outer.clone()
+                w.at = .Some(at)
+                i = inner.last + 1
+            }
+            if i <= it.last { read_types(table, t, i, it.last + 1, mut w) }
+        }
+        .Struct | .Enum | .Refined | .Bundle => {
+            let fields = d.item.fields.clone()
+            for v in d.item.variants {
+                for f in v.fields { fields.push(f.clone()) }
+            }
+            let i = read_lead(table, t, it, mut w)
+            for f in fields {
+                // `name: T = default`
+                let eq = f.first
+                while eq < f.last && !t.is_punct(eq, scip_blood.lex.EQ) { eq = t.after(eq) }
+                if eq >= f.last || eq < i { continue }
+                read_types(table, t, i, eq, mut w)
+                let _ = read_block(table, t, eq + 1, f.last + 1, f.ty, mut w)
+                i = f.last + 1
+            }
+            read_clauses(table, t, i, it.last + 1, mut w)
+        }
+    }
+}
+
+/// The attributes before a declaration's name, answering where the rest of its header starts.
+priv fn read_lead(table: scip_blood.names.Table, t: scip_blood.lex.Tokens, it: scip_blood.outline.Item, mut w: Walk) -> u64 {
+    if it.kind is .Impl { return it.first }
+    read_types(table, t, it.first, it.name_first, mut w)
+    it.name_last + 1
+}
+
+/// A header and the body after it, with the parameters' types known.
+priv fn read_callable(table: scip_blood.names.Table, t: scip_blood.lex.Tokens, at: scip_blood.names.Ref, it: scip_blood.outline.Item, mut w: Walk) {
+    let known = table.item_of(at)
+    let outer = w.visible.len()
+    w.result = known.ty.clone()
+    w.raised.truncate(0)
+    for i in 0..it.params.len() {
+        let tok = it.params[i].tok
+        w.out.locals.insert(tok, known.params[i].ty.clone())
+        w.visible.push(Visible { name: it.params[i].name.clone(), means: .Decl(scip_blood.names.Ref { part: .Param(i), ..at }), tok })
+    }
+    let i = read_lead(table, t, it, mut w)
+    for p in known.params {
+        // `name: T = default`
+        let eq = p.tok
+        while eq < it.head_end && !t.is_punct(eq, scip_blood.lex.EQ) && !t.is_punct(eq, scip_blood.lex.COMMA) && !t.is_punct(eq, scip_blood.lex.RPAREN) {
+            eq = t.after(eq)
+        }
+        if !t.is_punct(eq, scip_blood.lex.EQ) || eq >= it.head_end { continue }
+        read_types(table, t, i, eq, mut w)
+        i = std.num.max(read_expr(table, t, eq + 1, it.head_end, false, p.ty, mut w).next, eq + 1)
+    }
+    read_clauses(table, t, i, it.head_end, mut w)
+    if it.head_end < it.last {
+        if t.is_punct(it.head_end, scip_blood.lex.LBRACE) {
+            let _ = read_block(table, t, it.head_end + 1, it.last, known.ty, mut w)
+        } else if t.is_punct(it.head_end, scip_blood.lex.EQ) {
+            let _ = read_block(table, t, it.head_end + 1, it.last + 1, known.ty, mut w)
+        }
+    }
+    w.visible.truncate(outer)
+}
+
+/// The rest of a header, where a `requires`, `ensures` or `where` holds an expression.
+priv fn read_clauses(table: scip_blood.names.Table, t: scip_blood.lex.Tokens, lo: u64, hi: u64, mut w: Walk) {
+    let from = lo
+    let i = lo
+    while i < hi {
+        // `where T: Bound` is about types.
+        let bound = t.is_word(i, "where") && t.is_punct(i + 2, scip_blood.lex.COLON)
+        if (t.is_word(i, "requires") || t.is_word(i, "ensures") || t.is_word(i, "where")) && !bound && !w.answers_name(i) {
+            read_types(table, t, from, i, mut w)
+            i = std.num.max(read_expr(table, t, i + 1, hi, false, any(), mut w).next, i + 1)
+            from = i
+        } else {
+            i = t.after(i)
+        }
+    }
+    read_types(table, t, from, hi, mut w)
+}
+
+/// Names in declarations and types, where there is no expression to type. A bare lowercase word is
+/// syntax unless the compiler, a parameter or a type parameter says otherwise.
+priv fn read_types(table: scip_blood.names.Table, t: scip_blood.lex.Tokens, lo: u64, hi: u64, mut w: Walk) {
+    let i = lo
+    while i < hi {
+        if !t.is_ident(i) || w.sites.contains(i) {
+            i += 1
+            continue
+        }
+        if t.is_punct(i - 1, scip_blood.lex.DOT) && i > 0 {
+            // `.None`, or a member after `)`.
+            let known: Option<scip_blood.names.Ref> = match meaning_at(table, i, mut w) {
+                .Some(.Decl(r)) => mark_member(table, t, i, r, mut w)
+                _ => .None
+            }
+            if known is .None { w.out.missing.push(i) }
+            i += 1
+            continue
+        }
+        let head = read_path(table, t, i, false, mut w)
+        i = std.num.max(head.next, i + 1)
+    }
+}
+
+/// Words that begin or join expressions and name nothing.
+const WORDS: [str; 24] = [
+    "self", "assert", "defer", "errdefer", "fail", "try", "provide", "scope", "fork", "all", "race", "race_ok", "with_timeout", "quote", "move", "mut",
+    "view", "in", "is", "as", "catch", "default", "result", "_"
+]
+
+priv fn is_syntax(word: str) -> bool {
+    for w in WORDS {
+        if w == word { return true }
+    }
+    false
+}
+
+// Answers.
+
+/// What the compiler says token `tok` refers to. For a member this may be its owner.
+priv fn meaning_at(table: scip_blood.names.Table, tok: u64, mut w: Walk) -> Option<Meaning> from {} {
+    let answer = w.answers.get_view(tok) ?? return .None
+    if answer.target is .Some(target) {
+        let unit = table.unit_at.get(target.path) ?? return .None
+        let u = table.units[unit]
+        let spot = u.tokens.covering(u.lines.offset(target.at.line, target.at.col)) ?? return .None
+        if unit == w.unit && w.sites.get_view(spot) is .Some(r) { return .Some(.Decl(r.to_owned())) }
+        let row = item_at(u.outline.items.view_of(), spot) ?? return .None
+        let it = u.outline.items[row]
+        let nominal = it.kind is .Struct | .Enum | .Refined | .Trait | .Service | .Bundle
+        if spot < it.head_end || nominal { return .Some(.Decl(scip_blood.names.Ref { decl: u.first + row })) }
+        return if unit == w.unit { .Some(.Local(spot)) } else { .None }
+    }
+    if answer.hover.len() == 0 { return .None }
+    let text = answer.hover.clone()
+    let decl: Option<u64> = if w.hovers.get_view(text) is .Some(have) { have.to_owned() } else {
+        let found = hovered(table, text)
+        w.hovers.insert(text, found)
+        found
+    }
+    match decl {
+        .Some(d) => .Some(.Decl(scip_blood.names.Ref { decl: d }))
+        .None => .None
+    }
+}
+
+/// The item that covers token `tok`.
+priv fn item_at(items: [scip_blood.outline.Item], tok: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = items.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if items[mid].last < tok { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < items.len() && items[lo].first <= tok { .Some(lo) } else { .None }
+}
+
+/// The bundled declaration a hover text describes. The compiler has no file to point at for one.
+priv fn hovered(table: scip_blood.names.Table, text: str) -> Option<u64> {
+    let tokens = scip_blood.lex.scan(text.lines().get(1) ?? "")
+    let i: u64 = 0
+    while tokens.is_ident(i) && is_declaring(tokens.at(i)) { i += 1 }
+    if !tokens.is_ident(i) { return .None }
+    let name = scip_blood.outline.path_text(tokens, i, scip_blood.outline.path_end(tokens, i))
+    let scope = scip_blood.names.Scope {}
+    let bundled = name.starts_with("std.") || name.starts_with("cli.") || name.starts_with("bind.")
+    if bundled { return table.exact(name, scope) }
+    // A public declaration shows its label alone, which for a trait may be `Eq`.
+    let d = table.exact("std.$name", scope) ?? return .None
+    if table.decls[d].item.kind is .Trait | .Service { .Some(d) } else { .None }
+}
+
+priv fn is_declaring(word: str) -> bool {
+    for w in ["pub", "priv", "linear", "shareable", "extern", "fn", "const", "struct", "enum", "type", "trait", "service", "layer", "bundle"] {
+        if w == word { return true }
+    }
+    false
+}
+
+// Marks.
+
+priv fn mark(tok: u64, means: Meaning, mut w: Walk) {
+    if w.sites.contains(tok) { return }
+    w.out.marks.push(Mark { tok, means: means.clone() })
+}
+
+/// Marks each name before the last in a dotted path that spells out `full`. Tokens `first` and
+/// `last` are the path's ends, and the names in it are the final ones of `full`.
+priv fn mark_owners(table: scip_blood.names.Table, full: str, package: u64, first: u64, last: u64, mut w: Walk) {
+    let segments = full.split(".")
+    let n = segments.len()
+    let back = (last - first) / 2
+    while back > 0 {
+        if back < n {
+            let path = scip_blood.names.join_path(segments.view_of()[0..n - back])
+            let tok = last - 2 * back
+            if table.exact(path, w.scope) is .Some(d) {
+                mark(tok, .Decl(scip_blood.names.Ref { decl: d }), mut w)
+            } else if !scip_blood.symbol.starts_upper(segments[n - back - 1]) {
+                mark(tok, .Namespace { path, package }, mut w)
+            }
+        }
+        back -= 1
+    }
+}
+
+/// The member `name` of the declaration `r`: a variant, an operation, or a field.
+priv fn member_of(table: scip_blood.names.Table, r: scip_blood.names.Ref, name: str) -> Option<scip_blood.names.Ref> {
+    if r.op is .Some || !(r.part is .Whole) { return .None }
+    if table.variant_index(r.decl, name) is .Some(i) { return .Some(scip_blood.names.Ref { decl: r.decl, part: .Variant(i) }) }
+    if table.op_index(r.decl, name) is .Some(i) { return .Some(scip_blood.names.Ref { decl: r.decl, op: .Some(i) }) }
+    if table.field_index(r.decl, name) is .Some(i) { return .Some(scip_blood.names.Ref { decl: r.decl, part: .Field(i) }) }
+    .None
+}
+
+/// Whether the last segment of `r`'s name is `name`.
+priv fn is_named(table: scip_blood.names.Table, r: scip_blood.names.Ref, name: str) -> bool {
+    if r.op is .Some || !(r.part is .Whole) { return false }
+    let full = table.decls[r.decl].full
+    full == name || (full.len() > name.len() && full.ends_with(name) && full.byte(full.len() - name.len() - 1) == '.')
+}
+
+/// Marks the name after a dot, given the declaration the compiler connects it to, and answers what
+/// it is. `None` means the answer was about something around the name.
+priv fn mark_member(table: scip_blood.names.Table, t: scip_blood.lex.Tokens, tok: u64, r: scip_blood.names.Ref, mut w: Walk) -> Option<scip_blood.names.Ref> {
+    let name = t.name(tok)
+    let found: Option<scip_blood.names.Ref> = if is_named(table, r, name) { .Some(r) } else { member_of(table, r, name) }
+    if found is .Some(f) { mark(tok, .Decl(f), mut w) }
+    found
+}
+
+// Paths.
+
+/// The names of a path from `i` on: tokens `i`, `i + 2`, .. A capitalised name on a new line starts
+/// a variant of its own.
+priv fn path_length(t: scip_blood.lex.Tokens, i: u64) -> u64 {
+    let n: u64 = 1
+    let p = i
+    while t.is_punct(p + 1, scip_blood.lex.DOT) && t.is_ident(p + 2) {
+        if t.items[p + 1].nl && scip_blood.symbol.starts_upper(t.at(p + 2)) { break }
+        p += 2
+        n += 1
+    }
+    n
+}
+
+/// Resolves the leading path at `i`: its namespaces, its declaration, and a variant or operation
+/// right after it. The members past that are values', and `read_postfix` takes them. `strict` is
+/// for an expression, where a name that means nothing is worth counting.
+priv fn read_path(table: scip_blood.names.Table, t: scip_blood.lex.Tokens, i: u64, strict: bool, mut w: Walk) -> Head from {} {
+    let n = path_length(t, i)
+    let first = t.name(i)
+    let names: Vec<str> = []
+    for k in 0..n { names.push(t.name(i + 2 * k)) }
+    let used: u64 = 0
+    let decl: u64 = 0
+    match meaning_at(table, i, mut w) {
+        .Some(.Local(binder)) => {
+            mark(i, .Local(binder), mut w)
+            return Head { ty: w.out.locals.get(binder) ?? scip_blood.types.unknown(), next: i + 1 }
+        }
+        .Some(.Decl(r)) => {
+            if r.op is .Some || !(r.part is .Whole) {
+                if is_same_name(table, r, first) {
+                    mark(i, .Decl(r), mut w)
+                    return Head { ty: w.out.locals.get(site_of(table, r)) ?? scip_blood.types.unknown(), next: i + 1 }
+                }
+            } else if first == "Self" {
+                used = 1
+                decl = r.decl
+            } else {
+                used = spelled(table.decls[r.decl].full, names.view_of())
+                decl = r.decl
+            }
+        }
+        _ => ()
+    }
+    if used == 0 && n == 1 {
+        if own_name(table, i, first, w) is .Some(r) {
+            mark(i, .Decl(r), mut w)
+            let ty: scip_blood.types.Ty = match r.part {
+                .Generic(_) => scip_blood.types.Ty { head: .Param(first) }
+                _ => w.out.locals.get(site_of(table, r)) ?? scip_blood.types.unknown()
+            }
+            return Head { ty, next: i + 1 }
+        }
+    }
+    if used == 0 && first == "Self" {
+        if table.decl_of(w.scope.self_ty, w.scope) is .Some(d) {
+            used = 1
+            decl = d
+        } else {
+            return Head { ty: w.scope.self_ty.clone(), next: i + 1 }
+        }
+    }
+    if used == 0 && scip_blood.names.is_builtin(first) && n == 1 { return Head { ty: scip_blood.types.named(first), next: i + 1 } }
+    if used == 0 && t.kind_at(i + 2 * n - 1) == .Some(.StrOpen) && t.touches(i + 2 * n - 2) {
+        // `html"..."` calls the functions of namespace `html`.
+        let ns = scip_blood.names.join_path(names.view_of())
+        if table.exact("$ns.begin", w.scope) is .Some(begin) {
+            let package = table.decls[begin].package
+            mark_owners(table, ns, package, i, i + 2 * n - 2, mut w)
+            mark(i + 2 * n - 2, .Namespace { path: ns, package }, mut w)
+            read_holes(table, t, i + 2 * n, t.after(i + 2 * n - 1) - 1, mut w)
+            return tagged(table, begin, t.after(i + 2 * n - 1), w)
+        }
+    }
+    if used == 0 && strict && w.local(first) is .Some(v) {
+        // The compiler gives no answer in some places; the scopes do.
+        mark(i, v.means, mut w)
+        return Head { ty: w.out.locals.get(v.tok) ?? scip_blood.types.unknown(), next: i + 1 }
+    }
+    if used == 0 && n > 1 {
+        if own_name(table, i, first, w) is .Some(r) {
+            // `T.op`: an operation of a trait that bounds `T`.
+            mark(i, .Decl(r), mut w)
+            return bound_member(table, r, names[1], i + 2, mut w) ?? {
+                w.out.missing.push(i + 2)
+                Head { next: i + 3 }
+            }
+        }
+    }
+    if used == 0 {
+        let typed = false
+        for name in names {
+            if scip_blood.symbol.starts_upper(name) { typed = true }
+        }
+        if table.find(names.view_of(), w.scope) is .Some(found) {
+            // Without a capital, or `std`, the path must be spelled out whole: a lowercase name
+            // alone may be a word of the language.
+            let kind = table.decls[found.decl].item.kind
+            let called = kind is .Fn | .Const && !is_syntax(first) && (n > 1 || strict)
+            if typed || (called && found.used == n) {
+                used = found.used
+                decl = found.decl
+            }
+        }
+        if used == 0 {
+            let bundled = n > 1 && (first == "std" || first == "cli" || first == "bind")
+            if strict && !is_syntax(first) { w.out.missing.push(i) }
+            return Head { next: if typed || bundled { i + 2 * n - 1 } else { i + 1 } }
+        }
+    }
+    let d = table.decls[decl]
+    let tok = i + 2 * (used - 1)
+    mark(tok, .Decl(scip_blood.names.Ref { decl }), mut w)
+    if used > 1 { mark_owners(table, d.full, d.package, i, tok, mut w) }
+    let r = scip_blood.names.Ref { decl }
+    if used < n {
+        if d.item.kind is .Enum | .Trait | .Service {
+            if member_of(table, r, names[used]) is .Some(m) {
+                mark(tok + 2, .Decl(m), mut w)
+                return head_of(table, m, tok + 3, w)
+            }
+        }
+        // A companion the lookup did not reach in one step, such as `Self.new`.
+        if table.exact("${d.full}.${names[used]}", w.scope) is .Some(c) {
+            mark(tok + 2, .Decl(scip_blood.names.Ref { decl: c }), mut w)
+            return head_of(table, scip_blood.names.Ref { decl: c }, tok + 3, w)
+        }
+    }
+    head_of(table, r, tok + 1, w)
+}
+
+/// What a tagged string makes: the result of `finish` on the builder that `begin` returns.
+priv fn tagged(table: scip_blood.names.Table, begin: u64, next: u64, w: Walk) -> Head from {} {
+    let builder = table.decls[begin].item.ty.name() ?? return Head { next }
+    let finish = table.exact("$builder.finish", w.scope) ?? return Head { next }
+    let it = table.decls[finish].item
+    Head { ty: it.ty.clone(), next, fallible: it.fails.len() > 0 }
+}
+
+/// Operation `name`, at token `tok`, of the first trait bounding type parameter `r` that has it.
+priv fn bound_member(table: scip_blood.names.Table, r: scip_blood.names.Ref, name: str, tok: u64, mut w: Walk) -> Option<Head> from {} {
+    if r.part is .Generic(g) {
+        for bound in table.item_of(r).generics[g].bounds {
+            if table.decl_of(bound, w.scope) is .Some(d) {
+                if table.op_index(d, name) is .Some(op) {
+                    let found = scip_blood.names.Ref { decl: d, op: .Some(op) }
+                    mark(tok, .Decl(found), mut w)
+                    let head = head_of(table, found, tok + 1, w)
+                    head.binds.put("Self", scip_blood.types.Ty { head: .Param(table.item_of(r).generics[g].name.clone()) })
+                    return .Some(head)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// How many of `names` spell the end of `full`: 3 for `shop.cart.Line` in `[shop, cart, Line, new]`.
+priv fn spelled(full: str, names: [str]) -> u64 {
+    let segments = full.split(".")
+    let n = segments.len()
+    let used = std.num.min(names.len(), n)
+    while used > 0 {
+        let same = true
+        for k in 0..used {
+            if names[k] != segments[n - used + k] { same = false }
+        }
+        if same { return used }
+        used -= 1
+    }
+    0
+}
+
+priv fn is_same_name(table: scip_blood.names.Table, r: scip_blood.names.Ref, name: str) -> bool {
+    let it = table.item_of(r)
+    match r.part {
+        .Param(i) => it.params[i].name == name
+        .Generic(i) => it.generics[i].name == name
+        .Whole => it.label == name
+        _ => false
+    }
+}
+
+/// The token a parameter is declared at.
+priv fn site_of(table: scip_blood.names.Table, r: scip_blood.names.Ref) -> u64 {
+    match r.part {
+        .Param(i) => table.item_of(r).params[i].tok
+        _ => std.u64.MAX
+    }
+}
+
+/// A type parameter, or a parameter named in a clause such as `from { x }`, of the item being read.
+priv fn own_name(table: scip_blood.names.Table, tok: u64, name: str, w: Walk) -> Option<scip_blood.names.Ref> {
+    let at = w.at ?? return .None
+    let owners: Vec<scip_blood.names.Ref> = [at]
+    if at.op is .Some { owners.push(scip_blood.names.Ref { decl: at.decl }) }
+    for owner in owners {
+        let it = table.item_of(owner)
+        for i in 0..it.generics.len() {
+            if it.generics[i].name == name { return .Some(scip_blood.names.Ref { part: .Generic(i), ..owner }) }
+        }
+        // `from { x }` after the parameters names one of them.
+        if tok < it.head_end && it.params.len() > 0 && tok > it.params[it.params.len() - 1].tok {
+            for i in 0..it.params.len() {
+                if it.params[i].name == name { return .Some(scip_blood.names.Ref { part: .Param(i), ..owner }) }
+            }
+        }
+    }
+    .None
+}
+
+/// The value `r` is, used by name.
+priv fn head_of(table: scip_blood.names.Table, r: scip_blood.names.Ref, next: u64, w: Walk) -> Head from {} {
+    let it = table.item_of(r)
+    match r.part {
+        .Variant(_) => return Head { ty: loose_type(table, r.decl), next, builds: .Some(r) }
+        .Whole => ()
+        _ => return Head { next }
+    }
+    match it.kind {
+        .Fn | .Layer => Head { next, callee: .Some(r) }
+        .Const => Head { ty: it.ty.clone(), next }
+        .Struct | .Enum | .Refined => Head { ty: loose_type(table, r.decl), next, builds: .Some(r) }
+        _ => Head { next }
+    }
+}
+
+/// The type `decl` declares, with its arguments not known yet.
+priv fn loose_type(table: scip_blood.names.Table, decl: u64) -> scip_blood.types.Ty from {} {
+    scip_blood.types.substitute(table.type_of_decl(table.decls[decl]), scip_blood.types.Binds {})
+}
+
+/// The parameters of `ty`'s declaration, bound to its arguments.
+priv fn binds_of(table: scip_blood.names.Table, decl: u64, ty: scip_blood.types.Ty) -> scip_blood.types.Binds from {} {
+    let binds = scip_blood.types.Binds {}
+    let generics = table.decls[decl].item.generics
+    for i in 0..std.num.min(generics.len(), ty.args.len()) { binds.put(generics[i].name, ty.args[i]) }
+    binds
+}
+
+/// The struct or enum behind `ty`, through any refinement.
+priv fn nominal_of(table: scip_blood.names.Table, ty: scip_blood.types.Ty, w: Walk) -> Option<Nominal> from {} {
+    let decl = table.decl_of(ty, w.scope) ?? return .None
+    let binds = binds_of(table, decl, ty)
+    if table.decls[decl].item.kind is .Refined {
+        let base = scip_blood.types.substitute(table.decls[decl].item.ty, binds)
+        if base.name() == ty.name() { return .None }
+        return nominal_of(table, base, w)
+    }
+    .Some(Nominal { decl, binds })
+}
+
+priv struct Nominal {
+    priv decl: u64
+    priv binds: scip_blood.types.Binds
+}
+
+// Blocks and expressions. `want` is the type the surroundings ask for. It decides what a bare
+// `.Variant` belongs to when the compiler does not say.
+
+priv fn any() -> scip_blood.types.Ty { scip_blood.types.unknown() }
+
+/// Statements from `lo` to `hi`, answering the type of the last one.
+priv fn read_block(table: scip_blood.names.Table, t: scip_blood.lex.Tokens, lo: u64, hi: u64, want: scip_blood.types.Ty, mut w: Walk) -> scip_blood.types.Ty from {} {
+    let last = scip_blood.types.unknown()
+    let i = lo
+    while i < hi {
+        if t.is_punct(i, scip_blood.lex.SEMI) || t.is_punct(i, scip_blood.lex.COMMA) {
+            i += 1
+            continue
+        }
+        if t.is_word(i, "let") {
+            i = std.num.max(read_let(table, t, i + 1, hi, mut w), i + 1)
+            last = scip_blood.types.unknown()
+            continue
+        }
+        let v = read_expr(table, t, i, hi, false, want, mut w)
+        i = std.num.max(v.next, i + 1)
+        last = v.ty.clone()
+    }
+    last
+}
+
+/// `let pattern: T = value else { .. }`, from the pattern on.
+priv fn read_let(table: scip_blood.names.Table, t: scip_blood.lex.Tokens, at: u64, hi: u64, mut w: Walk) -> u64 {
+    let i = if t.is_word(at, "assert") { at + 1 } else { at }
+    // The pattern ends at the `:` or `=` outside its brackets.
+    let mid = i
+    while mid < hi && !t.is_punct(mid, scip_blood.lex.COLON) && !t.is_punct(mid, scip_blood.lex.EQ) { mid = t.after(mid) }
+    let ty = scip_blood.types.unknown()
+    let eq = mid
+    if t.is_punct(mid, scip_blood.lex.COLON) {
+        let p = scip_blood.types.parse(t, mid + 1)
+        read_types(table, t, mid + 1, p.next, mut w)
+        ty = table.resolve(p.ty, w.scope)
+        eq = p.next
+    }
+    let next = eq
+    if t.is_punct(eq, scip_blood.lex.EQ) {
+        let v = read_expr(table, t, eq + 1, hi, false, ty, mut w)
+        if ty.is_unknown() { ty = v.ty.clone() } else { ty = fill(ty, v.ty) }
+        next = v.next
+    }
+    read_pattern(table, t, i, mid, ty, mut w)
+    if t.is_word(next, "else") && t.is_punct(next + 1, scip_blood.lex.LBRACE) {
+        let v = read_group(table, t, next + 1, any(), mut w)
+        next = v.next
+    }
+    next
+}
+
+/// `written` with the arguments it leaves open taken from `actual`.
+priv fn fill(written: scip_blood.types.Ty, actual: scip_blood.types.Ty) -> scip_blood.types.Ty from {} {
+    if written.args.len() == 0 && actual.args.len() > 0 && written.name() == actual.name() && written.name() is .Some { actual.clone() } else { written.clone() }
+}
+
+/// The statements inside the `{` at `open`.
+priv fn read_group(table: scip_blood.names.Table, t: scip_blood.lex.Tokens, open: u64, want: scip_blood.types.Ty, mut w: Walk) -> Val from {} {
+    let close = t.items[open].mate ?? return Val { ty: scip_blood.types.unknown(), next: open + 1 }
+    let outer = w.visible.len()
+    let ty = read_block(table, t, open + 1, close, want, mut w)
+    w.visible.truncate(outer)
+    Val { ty, next: close + 1 }
+}
+
+priv fn is_header_brace(t: scip_blood.lex.Tokens, i: u64, header: bool) -> bool { header && t.is_punct(i, scip_blood.lex.LBRACE) }
+
+/// One expression. `header` is for the expression after `if`, `while`, `for` or `match`, where a
+/// `{` begins the body.
+priv fn read_expr(table: scip_blood.names.Table, t: scip_blood.lex.Tokens, at: u64, hi: u64, header: bool, want: scip_blood.types.Ty, mut w: Walk) -> Val from {} {
+    let raised = w.raised.len()
+    let logic = false
+    let fallible = false
+    let left = read_unary(table, t, at, hi, header, want, mut w)
+    let ty = left.ty.clone()
+    let i = left.next
+    fallible = left.fallible
+    while i < hi {
+        if t.is_word(i, "is") {
+            i = read_pattern(table, t, i + 1, pattern_end(t, i + 1, hi, header), ty, mut w)
+            ty = scip_blood.types.named("bool")
+            continue
+        }
+        if t.is_word(i, "as") {
+            let p = scip_blood.types.parse(t, i + 1)
+            read_types(table, t, i + 1, p.next, mut w)
+            ty = table.resolve(p.ty, w.scope)
+            i = p.next
+            continue
+        }
+        if t.is_word(i, "catch") && t.is_punct(i + 1, scip_blood.lex.LBRACE) {
+            let failure = only(w.raised.view_of()[raised..w.raised.len()])
+            w.raised.truncate(raised)
+            read_arms(table, t, i + 1, failure, either(ty, want), mut w)
+            i = t.after(i + 1)
+            continue
+        }
+        let width = operator_width(t, i)
+        if width == 0 { break }
+        let code = t.items[i].code
+        if code == scip_blood.lex.EQ {
+            // An assignment takes everything after it.
+            let value = read_expr(table, t, i + 1, hi, header, ty, mut w)
+            return Val { ty: any(), next: std.num.max(value.next, i + 1) }
+        }
+        let right = read_unary(table, t, i + width, hi, header, side(code, ty, want), mut w)
+        i = std.num.max(right.next, i + width)
+        if code == scip_blood.lex.OR || code == AND {
+            // `a && b is .P`: what follows is about `b` alone.
+            logic = true
+            ty = right.ty.clone()
+        } else {
+            ty = if code == scip_blood.lex.NULLISH && fallible && !ty.is_unknown() { ty } else { binary_type(code, width, ty, right.ty) }
+        }
+        fallible = right.fallible
+    }
+    Val { ty: if logic { scip_blood.types.named("bool") } else { ty }, next: i }
+}
+
+/// `&&`
+const AND: u16 = 9766
+
+/// The type all of `types` share, or `Unknown`.
+priv fn only(types: [scip_blood.types.Ty]) -> scip_blood.types.Ty from {} {
+    if types.len() == 0 { return any() }
+    for ty in types {
+        if ty.is_unknown() || ty.name() != types[0].name() { return any() }
+    }
+    types[0].clone()
+}
+
+/// How many tokens the binary operator at `i` takes, or 0 when none is there.
+priv fn operator_width(t: scip_blood.lex.Tokens, i: u64) -> u64 {
+    if i >= t.items.len() || !(t.items[i].kind is .Punct) { return 0 }
+    let c = t.items[i].code
+    if c == scip_blood.lex.DOTS || c == scip_blood.lex.NULLISH || c == scip_blood.lex.EQ || c == scip_blood.lex.OR { return if c == scip_blood.lex.DOTS && t.is_punct(i + 1, scip_blood.lex.EQ) { 2 } else { 1 } }
+    let single = c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '&' || c == '|' || c == '^' || c == '<' || c == '>'
+    let pair = c > 255 && c != scip_blood.lex.ARROW && c != scip_blood.lex.FAT_ARROW
+    if !single && !pair { return 0 }
+    // A `-` that starts a line starts an expression.
+    if t.items[i].nl && c == '-' { return 0 }
+    if single && t.touches(i) && (t.is_punct(i + 1, scip_blood.lex.EQ) || t.is_punct(i + 1, c)) {
+        // `+=`, `<<`, and `<<=`.
+        return if t.is_punct(i + 2, scip_blood.lex.EQ) && t.touches(i + 1) { 3 } else { 2 }
+    }
+    if single && t.touches(i) && i + 1 < t.items.len() && t.items[i + 1].code == '=' + ('=' << 8) { return 2 }
+    1
+}
+
+/// `a`, or `b` when `a` is not known.
+priv fn either(a: scip_blood.types.Ty, b: scip_blood.types.Ty) -> scip_blood.types.Ty from {} { if a.is_unknown() { b.clone() } else { a.clone() } }
+
+/// What the right side of operator `code` should be, after a left side of type `left`.
+priv fn side(code: u16, left: scip_blood.types.Ty, want: scip_blood.types.Ty) -> scip_blood.types.Ty from {} {
+    if code == scip_blood.lex.NULLISH { want.clone() } else { left.clone() }
+}
+
+/// Part `k` of a tuple type, or the type itself for a lone value in parentheses.
+priv fn part_of(ty: scip_blood.types.Ty, k: u64) -> scip_blood.types.Ty from {} { if ty.head is .Tuple { ty.arg(k) } else { ty.clone() } }
+
+priv fn binary_type(code: u16, width: u64, left: scip_blood.types.Ty, right: scip_blood.types.Ty) -> scip_blood.types.Ty from {} {
+    if code == scip_blood.lex.NULLISH {
+        let inner = unwrapped(left)
+        return if inner.is_unknown() { right.clone() } else { inner }
+    }
+    if code == scip_blood.lex.DOTS {
+        return scip_blood.types.Ty { head: .List, args: [either(left, right)] }
+    }
+    if code > 255 || (width == 1 && (code == '<' || code == '>')) {
+        // Vectors compare lane by lane.
+        let lanes = if left.name() == .Some("simd") { left.arg(1) } else if right.name() == .Some("simd") { right.arg(1) } else { any() }
+        if !lanes.is_unknown() { return scip_blood.types.Ty { head: .Name("simd"), args: [scip_blood.types.named("bool"), lanes] } }
+        return scip_blood.types.named("bool")
+    }
+    either(left, right)
+}
+
+/// What `?` or `??` leaves of an `Option` or `Result`. A failure is not part of the type.
+priv fn unwrapped(ty: scip_blood.types.Ty) -> scip_blood.types.Ty from {} {
+    match ty.name() {
+        .Some(n) => if n == "std.Option" || n == "std.Result" { ty.arg(0) } else { ty.clone() }
+        .None => ty.clone()
+    }
+}
+
+/// Words that stand before an expression and leave its type alone.
+priv fn is_prefix(word: str) -> bool {
+    word == "move" || word == "mut" || word == "view" || word == "return" || word == "break" || word == "fail" || word == "assert"
+        || word == "defer" || word == "errdefer" || word == "in"
+}
+
+priv fn read_unary(table: scip_blood.names.Table, t: scip_blood.lex.Tokens, at: u64, hi: u64, header: bool, asked: scip_blood.types.Ty, mut w: Walk) -> Val from {} {
+    let i = at
+    let want = asked.clone()
+    let breaks = false
+    while i < hi {
+        let sign = t.is_punct(i, scip_blood.lex.BANG) || t.is_punct(i, '-') || t.is_punct(i, '~') || t.is_punct(i, scip_blood.lex.DOTS)
+        let word = t.is_ident(i) && is_prefix(t.at(i)) && !w.answers_name(i) && starts_value(t, i + 1)
+        if !sign && !word { break }
+        if word && t.is_word(i, "return") { want = w.result.clone() }
+        if word && t.is_word(i, "break") {
+            want = w.broken.clone()
+            breaks = true
+        }
+        if word && (t.is_word(i, "fail") || t.is_word(i, "defer")) { want = any() }
+        i += 1
+    }
+    if i >= hi { return Val { ty: scip_blood.types.unknown(), next: hi } }
+    let v = read_primary(table, t, i, hi, header, want, mut w)
+    // The first value that leaves a loop says what the loop answers.
+    if breaks && w.broken.is_unknown() { w.broken = v.ty.clone() }
+    v
+}
+
+/// Whether the compiler knows token `i` as a name, so it is not a keyword here.
+priv fn Walk.answers_name(w: Walk, i: u64) -> bool {
+    match w.answers.get_view(i) {
+        .Some(a) => a.target is .Some
+        .None => false
+    }
+}
+
+/// Whether an expression can start at `i` on the same line, so the word before it is a prefix.
+priv fn starts_value(t: scip_blood.lex.Tokens, i: u64) -> bool {
+    if i >= t.items.len() || t.items[i].nl { return false }
+    if !(t.items[i].kind is .Punct) { return !t.is_word(i, "is") && !t.is_word(i, "as") && !t.is_word(i, "else") }
+    let c = t.items[i].code
+    c == scip_blood.lex.LPAREN || c == scip_blood.lex.LBRACKET || c == scip_blood.lex.LBRACE || c == scip_blood.lex.DOT
+        || c == scip_blood.lex.BANG || c == '-' || c == scip_blood.lex.PIPE || c == scip_blood.lex.OR
+}
+
+priv fn read_primary(table: scip_blood.names.Table, t: scip_blood.lex.Tokens, i: u64, hi: u64, header: bool, want: scip_blood.types.Ty, mut w: Walk) -> Val from {} {
+    let unknown = scip_blood.types.unknown()
+    match t.items[i].kind {
+        .Number => return read_postfix(table, t, Head { ty: number_type(t.at(i)), next: i + 1 }, hi, header, mut w)
+        .Literal => {
+            let text = t.at(i)
+            let ty = if text.starts_with("r") { scip_blood.types.named("str") } else { unknown }
+            return read_postfix(table, t, Head { ty, next: i + 1 }, hi, header, mut w)
+        }
+        .StrOpen => {
+            let close = t.items[i].mate ?? return Val { ty: unknown, next: i + 1 }
+            read_holes(table, t, i + 1, close, mut w)
+            return read_postfix(table, t, Head { ty: scip_blood.types.named("str"), next: close + 1 }, hi, header, mut w)
+        }
+        .StrClose => return Val { ty: unknown, next: i + 1 }
+        .Punct => return read_bracketed(table, t, i, hi, header, want, mut w)
+        .Ident => ()
+    }
+    if read_keyword(table, t, i, hi, header, want, mut w) is .Some(v) {
+        return read_postfix(table, t, Head { ty: v.ty.clone(), next: v.next }, hi, header, mut w)
+    }
+    if t.is_word(i, "true") || t.is_word(i, "false") { return Val { ty: scip_blood.types.named("bool"), next: i + 1 } }
+    let head = read_path(table, t, i, true, mut w)
+    read_postfix(table, t, head, hi, header, mut w)
+}
+
+/// `$name` and `${expr}` inside a string.
+priv fn read_holes(table: scip_blood.names.Table, t: scip_blood.lex.Tokens, lo: u64, hi: u64, mut w: Walk) {
+    let i = lo
+    while i < hi {
+        if t.is_punct(i, scip_blood.lex.LBRACE) {
+            i = read_group(table, t, i, any(), mut w).next
+        } else {
+            if t.is_ident(i) { read_path(table, t, i, true, mut w) }
+            i += 1
+        }
+    }
+}
+
+priv fn number_type(text: str) -> scip_blood.types.Ty {
+    for name in ["u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f16", "f32", "f64"] {
+        if text.ends_with(name) { return scip_blood.types.named(name) }
+    }
+    scip_blood.types.unknown()
+}
+
+/// An expression that starts with punctuation: a group, a list, a block, a closure or `.Variant`.
+priv fn read_bracketed(table: scip_blood.names.Table, t: scip_blood.lex.Tokens, i: u64, hi: u64, header: bool, want: scip_blood.types.Ty, mut w: Walk) -> Val from {} {
+    let unknown = scip_blood.types.unknown()
+    let code = t.items[i].code
+    if code == scip_blood.lex.LPAREN {
+        let close = t.items[i].mate ?? return Val { ty: unknown, next: i + 1 }
+        let items = read_list(table, t, i + 1, close, want, mut w)
+        let ty = if items.len() == 1 { items[0].clone() } else { scip_blood.types.Ty { head: .Tuple, args: items } }
+        return read_postfix(table, t, Head { ty, next: close + 1 }, hi, header, mut w)
+    }
+    if code == scip_blood.lex.LBRACKET {
+        let close = t.items[i].mate ?? return Val { ty: unknown, next: i + 1 }
+        let ty = read_list_literal(table, t, i, close, want, mut w)
+        return read_postfix(table, t, Head { ty, next: close + 1 }, hi, header, mut w)
+    }
+    if code == scip_blood.lex.LBRACE {
+        if header { return Val { ty: unknown, next: i } }
+        if closure_head(t, i) is .Some(_) { return read_closure(table, t, i, hi, want, mut w) }
+        return read_group(table, t, i, want, mut w)
+    }
+    if code == scip_blood.lex.PIPE || code == scip_blood.lex.OR { return read_closure(table, t, i, hi, want, mut w) }
+    if code == scip_blood.lex.DOT && t.is_ident(i + 1) {
+        let head = Head { next: i + 2 }
+        if variant_at(table, t, i + 1, want, mut w) is .Some(m) {
+            head = head_of(table, m, i + 2, w)
+            // The wanted type's arguments say what the payload is.
+            if want.name() is .Some && want.name() == head.ty.name() { head.ty = want.clone() }
+        }
+        return read_postfix(table, t, head, hi, header, mut w)
+    }
+    if code == scip_blood.lex.DOT && t.is_punct(i + 1, scip_blood.lex.LBRACE) && !header {
+        let close = t.items[i + 1].mate ?? return Val { ty: unknown, next: i + 2 }
+        let what: Option<Build> = .None
+        if nominal_of(table, want, w) is .Some(on) {
+            let r = scip_blood.names.Ref { decl: on.decl }
+            if table.item_of(r).kind is .Struct { what = .Some(build(table, r, Head { ty: want.clone(), next: i })) }
+        }
+        return Val { ty: read_initializers(table, t, i + 1, close, move what, mut w), next: close + 1 }
+    }
+    Val { ty: unknown, next: i + 1 }
+}
+
+/// Marks the variant named by token `tok`, after a bare dot: the compiler's answer, or else the
+/// variant of the type wanted there.
+priv fn variant_at(table: scip_blood.names.Table, t: scip_blood.lex.Tokens, tok: u64, want: scip_blood.types.Ty, mut w: Walk) -> Option<scip_blood.names.Ref> {
+    let known: Option<scip_blood.names.Ref> = if meaning_at(table, tok, mut w) is .Some(.Decl(r)) {
+        .Some(r)
+    } else if nominal_of(table, want, w) is .Some(on) {
+        .Some(scip_blood.names.Ref { decl: on.decl })
+    } else { .None }
+    let found: Option<scip_blood.names.Ref> = match known {
+        .Some(r) => mark_member(table, t, tok, r, mut w)
+        .None => .None
+    }
+    if found is .None { w.out.missing.push(tok) }
+    found
+}
+
+/// Comma-separated expressions, with their types.
+/// Each is wanted as the part of `want` at its place, or as `want` itself when it is no tuple.
+priv fn read_list(table: scip_blood.names.Table, t: scip_blood.lex.Tokens, lo: u64, hi: u64, want: scip_blood.types.Ty, mut w: Walk) -> Vec<scip_blood.types.Ty> from {} {
+    let out: Vec<scip_blood.types.Ty> = []
+    let i = lo
+    while i < hi {
+        if t.is_punct(i, scip_blood.lex.COMMA) || t.is_punct(i, scip_blood.lex.SEMI) {
+            i += 1
+            continue
+        }
+        let part = part_of(want, out.len())
+        let v = read_expr(table, t, i, hi, false, part, mut w)
+        i = std.num.max(v.next, i + 1)
+        out.push(v.ty.clone())
+    }
+    out
+}
+
+/// `[a, b]`, `[a; n]` or `[expr for pattern in source if filter]`, whose binder comes after its use.
+priv fn read_list_literal(table: scip_blood.names.Table, t: scip_blood.lex.Tokens, open: u64, close: u64, want: scip_blood.types.Ty, mut w: Walk) -> scip_blood.types.Ty from {} {
+    let split = open + 1
+    while split < close && !t.is_word(split, "for") { split = t.after(split) }
+    if split < close {
+        let i = read_for_head(table, t, split + 1, close, false, mut w)
+        if t.is_word(i, "if") { read_expr(table, t, i + 1, close, false, any(), mut w) }
+    }
+    let elem_want = if want.head is .List || scip_blood.types.is_vec(want) { want.arg(0) } else { any() }
+    let items = read_list(table, t, open + 1, split, if elem_want.head is .Tuple { any() } else { elem_want }, mut w)
+    let elem = scip_blood.types.unknown()
+    for ty in items {
+        if elem.is_unknown() { elem = ty.clone() }
+    }
+    scip_blood.types.Ty { head: .List, args: [elem] }
+}
+
+/// `pattern: T in source`, answering the token after it.
+priv fn read_for_head(table: scip_blood.names.Table, t: scip_blood.lex.Tokens, at: u64, hi: u64, header: bool, mut w: Walk) -> u64 {
+    let mid = at
+    while mid < hi && !t.is_word(mid, "in") && !t.is_punct(mid, scip_blood.lex.COLON) { mid = t.after(mid) }
+    let ty = scip_blood.types.unknown()
+    let i = mid
+    if t.is_punct(mid, scip_blood.lex.COLON) {
+        let p = scip_blood.types.parse(t, mid + 1)
+        read_types(table, t, mid + 1, p.next, mut w)
+        ty = table.resolve(p.ty, w.scope)
+        i = p.next
+    }
+    let v = read_expr(table, t, i + 1, hi, header, any(), mut w)
+    if ty.is_unknown() { ty = element_of(table, v.ty) }
+    read_pattern(table, t, at, mid, ty, mut w)
+    v.next
+}
+
+/// What a `for` over `ty` yields.
+priv fn element_of(table: scip_blood.names.Table, ty: scip_blood.types.Ty) -> scip_blood.types.Ty from {} {
+    if ty.head is .List || scip_blood.types.is_vec(ty) { return ty.arg(0) }
+    match ty.name() {
+        .Some(n) => table.yielded(n, ty)
+        .None => scip_blood.types.unknown()
+    }
+}
+
+/// An expression that begins with a keyword at `i`, or `None` when the word is a name.
+priv fn read_keyword(table: scip_blood.names.Table, t: scip_blood.lex.Tokens, i: u64, hi: u64, header: bool, want: scip_blood.types.Ty, mut w: Walk) -> Option<Val> from {} {
+    if w.answers_name(i) { return .None }
+    // What a condition, a `for` or a `loop` binds is gone after its body.
+    let outer = w.visible.len()
+    let out = keyword_expr(table, t, i, hi, header, want, mut w)
+    w.visible.truncate(outer)
+    out
+}
+
+priv fn keyword_expr(table: scip_blood.names.Table, t: scip_blood.lex.Tokens, i: u64, hi: u64, header: bool, want: scip_blood.types.Ty, mut w: Walk) -> Option<Val> from {} {
+    let unknown = scip_blood.types.unknown()
+    let brace_next = t.is_punct(i + 1, scip_blood.lex.LBRACE)
+    match t.at(i) {
+        "if" => {
+            let cond = read_expr(table, t, i + 1, hi, true, any(), mut w)
+            if !t.is_punct(cond.next, scip_blood.lex.LBRACE) { return .Some(Val { ty: unknown, next: cond.next }) }
+            let then = read_group(table, t, cond.next, want, mut w)
+            if !t.is_word(then.next, "else") { return .Some(then) }
+            let other = read_expr_block(table, t, then.next + 1, hi, want, mut w)
+            .Some(Val { ty: if then.ty.is_unknown() { other.ty.clone() } else { then.ty.clone() }, next: other.next })
+        }
+        "match" => {
+            let on = read_expr(table, t, i + 1, hi, true, any(), mut w)
+            if !t.is_punct(on.next, scip_blood.lex.LBRACE) { return .Some(Val { ty: unknown, next: on.next }) }
+            let ty = read_arms(table, t, on.next, on.ty, want, mut w)
+            .Some(Val { ty, next: t.after(on.next) })
+        }
+        "while" => {
+            let cond = read_expr(table, t, i + 1, hi, true, any(), mut w)
+            if !t.is_punct(cond.next, scip_blood.lex.LBRACE) { return .Some(Val { ty: unknown, next: cond.next }) }
+            .Some(Val { ty: unknown, next: read_group(table, t, cond.next, any(), mut w).next })
+        }
+        "for" => {
+            let body = read_for_head(table, t, i + 1, hi, true, mut w)
+            if !t.is_punct(body, scip_blood.lex.LBRACE) { return .Some(Val { ty: unknown, next: body }) }
+            let next = read_group(table, t, body, any(), mut w).next
+            if t.is_word(next, "else") { next = read_expr_block(table, t, next + 1, hi, any(), mut w).next }
+            .Some(Val { ty: unknown, next })
+        }
+        "loop" => {
+            let body = i + 1
+            let outside = w.looped.clone()
+            let broken = w.broken.clone()
+            if t.is_punct(body, scip_blood.lex.LPAREN) {
+                w.looped = read_loop_state(table, t, body, mut w)
+                body = t.after(body)
+            }
+            if !t.is_punct(body, scip_blood.lex.LBRACE) { return .None }
+            w.broken = want.clone()
+            let next = read_group(table, t, body, any(), mut w).next
+            let ty = w.broken.clone()
+            w.looped = outside
+            w.broken = broken
+            .Some(Val { ty, next })
+        }
+        "try" => {
+            // `try { .. } catch { .. }` is the value itself, and alone it is a `Result`.
+            if brace_next && t.is_word(t.after(i + 1), "catch") { return .Some(read_group(table, t, i + 1, want, mut w)) }
+            if !brace_next && !starts_value(t, i + 1) { return .None }
+            let raised = w.raised.len()
+            let asked = if want.name() == .Some("std.Result") { want.arg(0) } else { any() }
+            let v = if brace_next { read_group(table, t, i + 1, asked, mut w) } else { read_expr(table, t, i + 1, hi, header, asked, mut w) }
+            let failure = only(w.raised.view_of()[raised..w.raised.len()])
+            w.raised.truncate(raised)
+            .Some(Val { ty: scip_blood.types.Ty { head: .Name("std.Result"), args: [v.ty.clone(), failure] }, next: v.next })
+        }
+        "provide" => {
+            if !brace_next { return .None }
+            let layers = read_group(table, t, i + 1, any(), mut w)
+            if !t.is_punct(layers.next, scip_blood.lex.LBRACE) { return .Some(layers) }
+            .Some(read_group(table, t, layers.next, want, mut w))
+        }
+        "fork" => {
+            if !brace_next { return .None }
+            let v = read_group(table, t, i + 1, any(), mut w)
+            .Some(Val { ty: scip_blood.types.Ty { head: .Name("std.tasks.Task"), args: [v.ty.clone()] }, next: v.next })
+        }
+        "scope" => {
+            if !brace_next { return .None }
+            .Some(read_group(table, t, i + 1, want, mut w))
+        }
+        "all" | "race" | "race_ok" | "quote" => {
+            if !brace_next { return .None }
+            .Some(Val { ty: unknown, next: read_group(table, t, i + 1, any(), mut w).next })
+        }
+        "continue" => {
+            if !t.is_punct(i + 1, scip_blood.lex.LPAREN) || t.items[i + 1].nl { return .Some(Val { ty: unknown, next: i + 1 }) }
+            let close = t.items[i + 1].mate ?? return .None
+            read_list(table, t, i + 2, close, w.looped.clone(), mut w)
+            .Some(Val { ty: unknown, next: close + 1 })
+        }
+        "return" | "break" => .Some(Val { ty: unknown, next: i + 1 })
+        _ => .None
+    }
+}
+
+/// What follows `else`: a block or another `if`.
+priv fn read_expr_block(table: scip_blood.names.Table, t: scip_blood.lex.Tokens, i: u64, hi: u64, want: scip_blood.types.Ty, mut w: Walk) -> Val from {} {
+    if t.is_punct(i, scip_blood.lex.LBRACE) { return read_group(table, t, i, want, mut w) }
+    read_unary(table, t, i, hi, false, want, mut w)
+}
+
+/// `(name: T = value, ..)` after `loop`, answering the types as a tuple.
+priv fn read_loop_state(table: scip_blood.names.Table, t: scip_blood.lex.Tokens, open: u64, mut w: Walk) -> scip_blood.types.Ty from {} {
+    let out = scip_blood.types.Ty { head: .Tuple }
+    let close = t.items[open].mate ?? return out
+    let i = open + 1
+    while i < close {
+        if t.is_punct(i, scip_blood.lex.COMMA) {
+            i += 1
+            continue
+        }
+        let next = std.num.max(read_let(table, t, i, close, mut w), i + 1)
+        out.args.push(w.out.locals.get(i) ?? scip_blood.types.unknown())
+        i = next
+    }
+    out
+}
+
+/// The arms of a `match` or `catch`, answering the first arm type that is known.
+priv fn read_arms(table: scip_blood.names.Table, t: scip_blood.lex.Tokens, open: u64, on: scip_blood.types.Ty, want: scip_blood.types.Ty, mut w: Walk) -> scip_blood.types.Ty from {} {
+    let close = t.items[open].mate ?? return scip_blood.types.unknown()
+    let out = scip_blood.types.unknown()
+    let i = open + 1
+    while i < close {
+        if t.is_punct(i, scip_blood.lex.COMMA) {
+            i += 1
+            continue
+        }
+        let arrow = i
+        let guard: Option<u64> = .None
+        while arrow < close && !t.is_punct(arrow, scip_blood.lex.FAT_ARROW) {
+            if t.is_word(arrow, "if") && guard is .None { guard = .Some(arrow) }
+            arrow = t.after(arrow)
+        }
+        let outer = w.visible.len()
+        read_pattern(table, t, i, guard ?? arrow, on, mut w)
+        if guard is .Some(g) { read_expr(table, t, g + 1, arrow, false, any(), mut w) }
+        if arrow >= close { break }
+        let v = if t.is_punct(arrow + 1, scip_blood.lex.LBRACE) {
+            read_group(table, t, arrow + 1, want, mut w)
+        } else {
+            read_expr(table, t, arrow + 1, close, false, want, mut w)
+        }
+        w.visible.truncate(outer)
+        if out.is_unknown() { out = v.ty.clone() }
+        i = std.num.max(v.next, arrow + 1)
+    }
+    out
+}
+
+// Patterns.
+
+/// Where the pattern after `is` ends: before `&&`, `||`, a closing bracket, or the body's `{`.
+priv fn pattern_end(t: scip_blood.lex.Tokens, at: u64, hi: u64, header: bool) -> u64 {
+    let i = at
+    while i < hi {
+        if i > at && t.items[i].nl && !t.is_punct(i, scip_blood.lex.PIPE) { return i }
+        if t.items[i].kind is .Punct {
+            let c = t.items[i].code
+            if c == scip_blood.lex.OR || c == scip_blood.lex.COMMA || c == scip_blood.lex.SEMI || c == scip_blood.lex.FAT_ARROW { return i }
+            // `&&`, `==` and the rest: a pattern has no operator but `|` and a range.
+            if c > 255 && c != scip_blood.lex.DOTS { return i }
+            if c == scip_blood.lex.LBRACE {
+                // `is .V { x } {` has a payload and a body; `is .V {` has only the body.
+                if i == at || !t.is_ident(i - 1) { return i }
+                let next = t.after(i)
+                let payload = is_payload(t, i) && (!header || is_continued(t, next, hi) || t.is_punct(next, AND) || t.is_punct(next, scip_blood.lex.OR))
+                if !payload { return i }
+            }
+        }
+        if t.is_word(i, "else") { return i }
+        i = t.after(i)
+    }
+    hi
+}
+
+/// Whether the `{` at `open` holds field names, as a pattern or a literal does.
+priv fn is_payload(t: scip_blood.lex.Tokens, open: u64) -> bool {
+    let i = open + 1
+    if t.is_punct(i, scip_blood.lex.RBRACE) || t.is_punct(i, scip_blood.lex.DOTS) { return true }
+    if t.is_word(i, "continue") || t.is_word(i, "break") || t.is_word(i, "return") { return false }
+    t.is_ident(i) && (t.is_punct(i + 1, scip_blood.lex.COLON) || t.is_punct(i + 1, scip_blood.lex.COMMA) || t.is_punct(i + 1, scip_blood.lex.RBRACE))
+}
+
+/// The pattern in tokens `lo` to `hi`, matched against a value of type `ty`. Answers `hi`.
+priv fn read_pattern(table: scip_blood.names.Table, t: scip_blood.lex.Tokens, lo: u64, hi: u64, ty: scip_blood.types.Ty, mut w: Walk) -> u64 {
+    let i = lo
+    while i < hi {
+        if t.is_ident(i) {
+            if (t.is_word(i, "mut") || t.is_word(i, "move") || t.is_word(i, "view")) && t.is_ident(i + 1) && i + 1 < hi {
+                i += 1
+                continue
+            }
+            let word = t.at(i)
+            if word == "_" || word == "true" || word == "false" {
+                i += 1
+                continue
+            }
+            // A capitalised name is a constant or a type, unless there is none of that name.
+            let path = path_length(t, i) > 1 || (scip_blood.symbol.starts_upper(word)
+                && (w.answers_name(i) || names_something(table, t.name(i), w) || i + 1 < hi && t.items[i + 1].mate is .Some))
+            if !path {
+                bind_local(i, t.name(i), ty, mut w)
+                i += 1
+                continue
+            }
+            let head = read_path(table, t, i, true, mut w)
+            i = std.num.max(read_payload(table, t, head, hi, ty, mut w), i + 1)
+            continue
+        }
+        if t.is_punct(i, scip_blood.lex.DOT) && t.is_ident(i + 1) {
+            let head = Head { next: i + 2 }
+            if variant_at(table, t, i + 1, ty, mut w) is .Some(m) { head = head_of(table, m, i + 2, w) }
+            i = read_payload(table, t, head, hi, ty, mut w)
+            continue
+        }
+        if t.is_punct(i, scip_blood.lex.LPAREN) {
+            let close = t.items[i].mate ?? return hi
+            read_pattern_list(table, t, i + 1, close, ty, mut w)
+            i = close + 1
+            continue
+        }
+        if t.is_punct(i, scip_blood.lex.LBRACKET) {
+            let close = t.items[i].mate ?? return hi
+            for (a, b) in parts(t, i + 1, close) { let _ = read_pattern(table, t, a, b, ty.arg(0), mut w) }
+            i = close + 1
+            continue
+        }
+        i += 1
+    }
+    hi
+}
+
+/// A tuple pattern, or one pattern in parentheses.
+priv fn read_pattern_list(table: scip_blood.names.Table, t: scip_blood.lex.Tokens, lo: u64, hi: u64, ty: scip_blood.types.Ty, mut w: Walk) {
+    let k: u64 = 0
+    for (a, b) in parts(t, lo, hi) {
+        let _ = read_pattern(table, t, a, b, part_of(ty, k), mut w)
+        k += 1
+    }
+}
+
+/// The first token and the end of each comma-separated part.
+priv fn parts(t: scip_blood.lex.Tokens, lo: u64, hi: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let i = lo
+    while i < hi {
+        let end = i
+        while end < hi && !t.is_punct(end, scip_blood.lex.COMMA) { end = t.after(end) }
+        out.push((i, end))
+        i = end + 1
+    }
+    out
+}
+
+priv fn names_something(table: scip_blood.names.Table, name: str, w: Walk) -> bool {
+    let path: Vec<str> = [name.clone()]
+    table.find(path.view_of(), w.scope) is .Some
+}
+
+priv fn bind_local(tok: u64, name: str, ty: scip_blood.types.Ty, mut w: Walk) {
+    if w.sites.contains(tok) { return }
+    w.out.locals.insert(tok, ty.clone())
+    w.out.marks.push(Mark { tok, means: .Local(tok), def: true })
+    w.visible.push(Visible { name: name.clone(), means: .Local(tok), tok })
+}
+
+/// The innermost local or parameter named `name`.
+priv fn Walk.local(w: Walk, name: str) -> Option<Visible> from {} {
+    let i = w.visible.len()
+    while i > 0 {
+        i -= 1
+        if w.visible[i].name == name { return .Some(w.visible[i].clone()) }
+    }
+    .None
+}
+
+/// The fields of a struct or variant that `head` can take, typed for a value of type `on`.
+priv struct Shape {
+    priv at: scip_blood.names.Ref
+    priv fields: Vec<scip_blood.outline.Field>
+}
+
+priv fn shape_of(table: scip_blood.names.Table, r: scip_blood.names.Ref, binds: scip_blood.types.Binds) -> Shape from {} {
+    let it = table.item_of(r)
+    let from: Vec<scip_blood.outline.Field> = match r.part {
+        .Variant(v) => it.variants[v].fields.clone()
+        _ => it.fields.clone()
+    }
+    for i in 0..from.len() { from[i].ty = scip_blood.types.substitute(from[i].ty, binds) }
+    Shape { at: r, fields: from }
+}
+
+priv fn Shape.member(s: Shape, i: u64) -> scip_blood.names.Ref {
+    match s.at.part {
+        .Variant(v) => scip_blood.names.Ref { part: .Payload { variant: v, field: i }, ..s.at }
+        _ => scip_blood.names.Ref { part: .Field(i), ..s.at }
+    }
+}
+
+priv fn Shape.index(s: Shape, name: str) -> Option<u64> {
+    for i in 0..s.fields.len() {
+        if s.fields[i].name == name && s.fields[i].tok is .Some { return .Some(i) }
+    }
+    .None
+}
+
+/// `{ a, b: pattern }` or `(pattern, ..)` after a path in a pattern. Answers the token after it.
+priv fn read_payload(table: scip_blood.names.Table, t: scip_blood.lex.Tokens, head: Head, hi: u64, ty: scip_blood.types.Ty, mut w: Walk) -> u64 {
+    let i = head.next
+    if i >= hi { return i }
+    let shape = Shape { at: scip_blood.names.Ref { decl: 0 }, fields: [] }
+    if head.builds is .Some(r) {
+        // The value's own arguments, when it is the same type.
+        let binds = if nominal_of(table, ty, w) is .Some(on) && on.decl == r.decl { on.binds.clone() } else { scip_blood.types.Binds {} }
+        shape = shape_of(table, r, binds)
+    }
+    if t.is_punct(i, scip_blood.lex.LPAREN) {
+        let close = t.items[i].mate ?? return hi
+        let k: u64 = 0
+        for (a, b) in parts(t, i + 1, close) {
+            let part = if k < shape.fields.len() { shape.fields[k].ty.clone() } else { scip_blood.types.unknown() }
+            let _ = read_pattern(table, t, a, b, part, mut w)
+            k += 1
+        }
+        return close + 1
+    }
+    if !t.is_punct(i, scip_blood.lex.LBRACE) { return i }
+    let close = t.items[i].mate ?? return hi
+    for (a, b) in parts(t, i + 1, close) { let _ = read_field_pattern(table, t, a, b, shape, mut w) }
+    close + 1
+}
+
+priv fn read_field_pattern(table: scip_blood.names.Table, t: scip_blood.lex.Tokens, lo: u64, hi: u64, shape: Shape, mut w: Walk) -> u64 {
+    let i = lo
+    while (t.is_word(i, "mut") || t.is_word(i, "move") || t.is_word(i, "view")) && t.is_ident(i + 1) && i + 1 < hi { i += 1 }
+    if !t.is_ident(i) { return hi }
+    let ty = scip_blood.types.unknown()
+    if shape.index(t.name(i)) is .Some(k) {
+        w.out.marks.push(Mark { tok: i, means: .Decl(shape.member(k)) })
+        ty = shape.fields[k].ty.clone()
+    } else {
+        w.out.missing.push(i)
+    }
+    if t.is_punct(i + 1, scip_blood.lex.COLON) { return read_pattern(table, t, i + 2, hi, ty, mut w) }
+    bind_local(i, t.name(i), ty, mut w)
+    hi
+}
+
+// Members, calls and literals.
+
+priv fn read_postfix(table: scip_blood.names.Table, t: scip_blood.lex.Tokens, move start: Head, hi: u64, header: bool, mut w: Walk) -> Val from {} {
+    let h = move start
+    while h.next < hi {
+        let i = h.next
+        if !(t.items[i].kind is .Punct) { break }
+        let c = t.items[i].code
+        let nl = t.items[i].nl
+        if c == scip_blood.lex.DOT {
+            if i + 1 >= hi { break }
+            if nl && scip_blood.symbol.starts_upper(t.at(i + 1)) { break }
+            h = read_member(table, t, h, mut w)
+        } else if c == scip_blood.lex.QUESTION {
+            h = Head { ty: if h.fallible { value_type(table, h) } else { unwrapped(value_type(table, h)) }, next: i + 1 }
+        } else if c == scip_blood.lex.LPAREN && !nl {
+            h = read_call(table, t, h, header, mut w)
+        } else if c == scip_blood.lex.LBRACKET && !nl {
+            let close = t.items[i].mate ?? break
+            h = Head { ty: read_index(table, t, value_type(table, h), i, close, mut w), next: close + 1 }
+        } else if c == scip_blood.lex.LT && type_arguments_end(t, i) is .Some(end) {
+            read_type_arguments(table, t, i, end, mut h, mut w)
+        } else if c == scip_blood.lex.LBRACE && !nl {
+            let close = t.items[i].mate ?? break
+            if h.builds is .Some(r) && is_payload(t, i) && (!header || is_continued(t, close + 1, hi)) {
+                h = Head { ty: read_initializers(table, t, i, close, .Some(build(table, r, h)), mut w), next: close + 1 }
+            } else if h.callee is .Some && !header {
+                h = read_call(table, t, h, header, mut w)
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    Val { ty: value_type(table, h), next: h.next, fallible: h.fallible }
+}
+
+/// Whether an expression goes on after a `}` in a header, so the braces were a literal's.
+priv fn is_continued(t: scip_blood.lex.Tokens, i: u64, hi: u64) -> bool { i < hi && t.items[i].kind is .Punct && !t.items[i].nl }
+
+/// The type of `h` when nothing calls it.
+priv fn value_type(table: scip_blood.names.Table, h: Head) -> scip_blood.types.Ty from {} {
+    let r = h.callee ?? return h.ty.clone()
+    let it = table.item_of(r)
+    // `xs.len` without parentheses reads a property, which is the call's result.
+    if h.receiver is .Some(on) && it.params.len() == 1 { return result_of(it, on) }
+    let args: Vec<scip_blood.types.Ty> = []
+    for p in it.params { args.push(scip_blood.types.substitute(p.ty, h.binds)) }
+    args.push(scip_blood.types.substitute(it.ty, h.binds))
+    scip_blood.types.Ty { head: .Fn, args }
+}
+
+priv fn result_of(it: scip_blood.outline.Item, receiver: scip_blood.types.Ty) -> scip_blood.types.Ty from {} {
+    let binds = scip_blood.types.Binds {}
+    scip_blood.types.unify(it.params[0].ty, receiver, mut binds)
+    scip_blood.types.substitute(it.ty, binds)
+}
+
+/// `.name` or `.0` after the value `h`.
+priv fn read_member(table: scip_blood.names.Table, t: scip_blood.lex.Tokens, h: Head, mut w: Walk) -> Head from {} {
+    let tok = h.next + 1
+    let on = value_type(table, h)
+    let next = tok + 1
+    if t.items[tok].kind is .Number {
+        let k = std.text.parse_u64(t.at(tok)) ?? 0
+        return Head { ty: if on.head is .Tuple { on.arg(k) } else { scip_blood.types.unknown() }, next }
+    }
+    if !t.is_ident(tok) { return Head { next } }
+    if meaning_at(table, tok, mut w) is .Some(.Decl(r)) {
+        if mark_member(table, t, tok, r, mut w) is .Some(m) {
+            if m.part is .Whole && table.item_of(m).kind is .Fn {
+                let binds = scip_blood.types.Binds {}
+                // An operation reached through the type that implements it.
+                if m.op is .Some && !on.is_unknown() { binds.put("Self", on) }
+                return Head { next, callee: .Some(m), receiver: .Some(on), binds }
+            }
+            if m.part is .Field(_) { return Head { ty: field_type(table, m, on, w), next } }
+            return head_of(table, m, next, w)
+        }
+    }
+    let name = t.name(tok)
+    if nominal_of(table, on, w) is .Some(n) {
+        if table.field_index(n.decl, name) is .Some(k) {
+            mark(tok, .Decl(scip_blood.names.Ref { decl: n.decl, part: .Field(k) }), mut w)
+            return Head { ty: scip_blood.types.substitute(table.decls[n.decl].item.fields[k].ty, n.binds), next }
+        }
+    }
+    if on.head is .Param(p) {
+        if own_name(table, tok, p, w) is .Some(r) {
+            if bound_member(table, r, name, tok, mut w) is .Some(found) { return Head { receiver: .Some(on), ..found } }
+        }
+    }
+    if companion_of(table, on, name, w) is .Some(r) {
+        mark(tok, .Decl(r), mut w)
+        return Head { next, callee: .Some(r), receiver: .Some(on) }
+    }
+    // Copies the compiler builds in: no declaration to point at, and the same type out.
+    if name == "clone" || name == "to_owned" {
+        return Head { ty: on, next: if t.is_punct(next, scip_blood.lex.LPAREN) { t.after(next) } else { next } }
+    }
+    let converted: str = if name.starts_with("to_") { name[3..name.len()].clone() } else { "" }
+    if scip_blood.names.is_builtin(converted) {
+        let after = if t.is_punct(next, scip_blood.lex.LPAREN) { t.after(next) } else { next }
+        return Head { ty: scip_blood.types.named(converted), next: after }
+    }
+    let builtin = name == "len" || name.starts_with("to_") || name.starts_with("is_")
+    let plain = on.head is .List | .Tuple | .Fn || (on.name() is .Some(n) && scip_blood.names.is_builtin(n))
+    if !builtin && !plain { w.out.missing.push(tok) }
+    Head { next }
+}
+
+/// The function a dot-call on a value of type `on` reaches by name: one declared under the type.
+priv fn companion_of(table: scip_blood.names.Table, on: scip_blood.types.Ty, name: str, w: Walk) -> Option<scip_blood.names.Ref> {
+    let owner = match on.head {
+        .Name(n) => if n == "simd" {
+            "std.simd.${on.arg(0).name() ?? return .None}x${on.arg(1).name() ?? return .None}"
+        } else if scip_blood.names.is_builtin(n) { "std.$n" } else { n.clone() }
+        .List => "std.slice"
+        _ => return .None
+    }
+    let decl = table.exact("$owner.$name", w.scope) ?? return .None
+    let it = table.decls[decl].item
+    if !(it.kind is .Fn) || it.params.len() == 0 { return .None }
+    // Its first parameter takes the receiver, or it is only called by its path.
+    let takes = it.params[0].ty.head is .List && on.head is .List || it.params[0].ty.name() == on.name()
+    if takes { .Some(scip_blood.names.Ref { decl }) } else { .None }
+}
+
+priv fn field_type(table: scip_blood.names.Table, m: scip_blood.names.Ref, on: scip_blood.types.Ty, w: Walk) -> scip_blood.types.Ty from {} {
+    let binds = if nominal_of(table, on, w) is .Some(n) { n.binds.clone() } else { scip_blood.types.Binds {} }
+    match m.part {
+        .Field(k) => scip_blood.types.substitute(table.decls[m.decl].item.fields[k].ty, binds)
+        _ => scip_blood.types.unknown()
+    }
+}
+
+/// The element of `on` at `[..]`, or a part of it for a range.
+priv fn read_index(table: scip_blood.names.Table, t: scip_blood.lex.Tokens, on: scip_blood.types.Ty, open: u64, close: u64, mut w: Walk) -> scip_blood.types.Ty from {} {
+    let range = false
+    let i = open + 1
+    while i < close {
+        if t.is_punct(i, scip_blood.lex.DOTS) { range = true }
+        i = t.after(i)
+    }
+    read_list(table, t, open + 1, close, any(), mut w)
+    if range { return if scip_blood.types.is_vec(on) { scip_blood.types.Ty { head: .List, args: [on.arg(0)] } } else { on.clone() } }
+    if on.head is .List || scip_blood.types.is_vec(on) { return on.arg(0) }
+    match on.name() {
+        .Some(n) => if n == "std.Map" { on.arg(1) } else { scip_blood.types.unknown() }
+        .None => scip_blood.types.unknown()
+    }
+}
+
+/// The `>` that closes type arguments opened at `i`, or `None` when `<` compares. Type arguments
+/// hold only names, brackets and commas, and a call, a literal or a member comes right after.
+priv fn type_arguments_end(t: scip_blood.lex.Tokens, i: u64) -> Option<u64> {
+    if i == 0 || !t.touches(i - 1) || !t.touches(i) { return .None }
+    let depth: u64 = 0
+    let k = i
+    while k < t.items.len() {
+        let c = t.items[k].code
+        if t.items[k].kind is .Punct {
+            if c == scip_blood.lex.LT {
+                depth += 1
+            } else if c == scip_blood.lex.GT {
+                depth -= 1
+                if depth == 0 { break }
+            } else if c != scip_blood.lex.DOT && c != scip_blood.lex.COMMA && c != scip_blood.lex.LPAREN && c != scip_blood.lex.RPAREN
+                && c != scip_blood.lex.LBRACKET && c != scip_blood.lex.RBRACKET && c != scip_blood.lex.ARROW && c != scip_blood.lex.SEMI {
+                return .None
+            }
+        } else if !(t.items[k].kind is .Ident | .Number) {
+            return .None
+        }
+        k += 1
+    }
+    let next = k + 1
+    if t.is_punct(next, scip_blood.lex.LPAREN) || t.is_punct(next, scip_blood.lex.LBRACE) || t.is_punct(next, scip_blood.lex.DOT) { .Some(k) } else { .None }
+}
+
+priv fn read_type_arguments(table: scip_blood.names.Table, t: scip_blood.lex.Tokens, open: u64, close: u64, mut h: Head, mut w: Walk) {
+    let args: Vec<scip_blood.types.Ty> = []
+    let i = open + 1
+    while i < close {
+        if t.is_punct(i, scip_blood.lex.COMMA) {
+            i += 1
+            continue
+        }
+        let p = scip_blood.types.parse(t, i)
+        args.push(table.resolve(p.ty, w.scope))
+        i = std.num.max(p.next, i + 1)
+    }
+    read_types(table, t, open + 1, close, mut w)
+    h.next = close + 1
+    if h.callee is .Some(r) {
+        let generics = table.item_of(r).generics
+        for k in 0..std.num.min(generics.len(), args.len()) { h.binds.put(generics[k].name, args[k]) }
+    } else if h.builds is .Some(_) {
+        h.ty.args = args
+    }
+}
+
+/// A literal being built: its fields, and the type it makes.
+priv struct Build {
+    priv shape: Shape
+    priv ty: scip_blood.types.Ty
+    /// The type arguments already written.
+    priv binds: scip_blood.types.Binds
+}
+
+priv fn build(table: scip_blood.names.Table, r: scip_blood.names.Ref, h: Head) -> Build from {} {
+    let it = table.item_of(r)
+    let fields: Vec<scip_blood.outline.Field> = match r.part {
+        .Variant(v) => it.variants[v].fields.clone()
+        _ => it.fields.clone()
+    }
+    Build { shape: Shape { at: r, fields }, ty: table.type_of_decl(table.decls[r.decl]), binds: binds_of(table, r.decl, h.ty) }
+}
+
+/// `{ a: value, b, ..rest }`. Answers the type it builds, with the arguments its values decide.
+priv fn read_initializers(table: scip_blood.names.Table, t: scip_blood.lex.Tokens, open: u64, close: u64, move building: Option<Build>, mut w: Walk) -> scip_blood.types.Ty from {} {
+    let what = move building
+    let i = open + 1
+    while i < close {
+        if t.is_punct(i, scip_blood.lex.COMMA) {
+            i += 1
+            continue
+        }
+        if !t.is_ident(i) {
+            i = std.num.max(read_expr(table, t, i, close, false, any(), mut w).next, i + 1)
+            continue
+        }
+        let ty = scip_blood.types.unknown()
+        let field: Option<u64> = .None
+        if what is .Some(b) {
+            field = b.shape.index(t.name(i))
+            if field is .Some(k) { w.out.marks.push(Mark { tok: i, means: .Decl(b.shape.member(k)) }) }
+        }
+        if field is .None { w.out.missing.push(i) }
+        if t.is_punct(i + 1, scip_blood.lex.COLON) {
+            let asked = any()
+            if what is .Some(b) {
+                if field is .Some(k) { asked = scip_blood.types.substitute(b.shape.fields[k].ty, b.binds) }
+            }
+            let v = read_expr(table, t, i + 2, close, false, asked, mut w)
+            ty = v.ty.clone()
+            i = std.num.max(v.next, i + 2)
+        } else {
+            // `{ n }` also reads the local `n`.
+            ty = read_shorthand(t, i, mut w)
+            i += 1
+        }
+        if field is .Some(k) {
+            if what is .Some(b) {
+                let binds = b.binds.clone()
+                scip_blood.types.unify(b.shape.fields[k].ty, ty, mut binds)
+                what = .Some(Build { shape: b.shape.clone(), ty: b.ty.clone(), binds })
+            }
+        }
+    }
+    match what {
+        .Some(b) => scip_blood.types.substitute(b.ty, b.binds)
+        .None => scip_blood.types.unknown()
+    }
+}
+
+/// The value of a shorthand field. The compiler answers with the struct there and not with the
+/// local, so the local comes from the scopes read so far.
+priv fn read_shorthand(t: scip_blood.lex.Tokens, tok: u64, mut w: Walk) -> scip_blood.types.Ty from {} {
+    let found = w.local(t.name(tok)) ?? {
+        w.out.missing.push(tok)
+        return scip_blood.types.unknown()
+    }
+    w.out.marks.push(Mark { tok, means: found.means.clone() })
+    w.out.locals.get(found.tok) ?? scip_blood.types.unknown()
+}
+
+/// The call at `h.next`: `(args)`, a trailing closure, or both.
+priv fn read_call(table: scip_blood.names.Table, t: scip_blood.lex.Tokens, h: Head, header: bool, mut w: Walk) -> Head from {} {
+    let i = h.next
+    let open = t.is_punct(i, scip_blood.lex.LPAREN)
+    let close = if open { t.items[i].mate ?? return Head { next: i + 1 } } else { i }
+    if h.builds is .Some(r) && open {
+        // `.Held(n)`: a variant's positional payload.
+        let b = build(table, r, h)
+        let asked = scip_blood.types.Ty { head: .Tuple }
+        for f in b.shape.fields { asked.args.push(scip_blood.types.substitute(f.ty, b.binds)) }
+        let types = read_list(table, t, i + 1, close, asked, mut w)
+        for k in 0..std.num.min(types.len(), b.shape.fields.len()) { scip_blood.types.unify(b.shape.fields[k].ty, types[k], mut b.binds) }
+        return Head { ty: scip_blood.types.substitute(b.ty, b.binds), next: close + 1 }
+    }
+    let r = h.callee ?? {
+        read_list(table, t, i + 1, close, any(), mut w)
+        return Head { ty: if h.ty.head is .Fn && h.ty.args.len() > 0 { h.ty.arg(h.ty.args.len() - 1) } else { scip_blood.types.unknown() }, next: close + 1 }
+    }
+    let it = table.item_of(r)
+    let binds = h.binds.clone()
+    let slot: u64 = 0
+    if h.receiver is .Some(on) && it.params.len() > 0 {
+        scip_blood.types.unify(it.params[0].ty, on, mut binds)
+        slot = 1
+    }
+    let next = close + 1
+    // Closures wait for the other arguments, which may decide their parameter types.
+    let later: Vec<(u64, u64, u64)> = []
+    if open {
+        let a = i + 1
+        while a < close {
+            let from = if t.is_ident(a) && t.is_punct(a + 1, scip_blood.lex.COLON) { a + 2 } else { a }
+            let end = argument_end(t, from, close)
+            if from > a {
+                let named = false
+                for k in 0..it.params.len() {
+                    if t.at(a) == it.params[k].name {
+                        mark(a, .Decl(scip_blood.names.Ref { part: .Param(k), ..r }), mut w)
+                        slot = k
+                        named = true
+                    }
+                }
+                if !named {
+                    // A label that is no parameter sets a field of the last one, an options struct.
+                    let ty = if it.params.len() > 0 { option_field(table, t, a, it.params[it.params.len() - 1].ty, mut w) } else { any() }
+                    let _ = read_block(table, t, from, end, ty, mut w)
+                    a = end + 1
+                    continue
+                }
+            }
+            if is_closure(t, from) {
+                later.push((from, end, slot))
+            } else {
+                let asked = if slot < it.params.len() { scip_blood.types.substitute(it.params[slot].ty, binds) } else { any() }
+                let types = read_list(table, t, from, end, scip_blood.types.Ty { head: .Tuple, args: [asked] }, mut w)
+                if slot < it.params.len() && types.len() > 0 { scip_blood.types.unify(it.params[slot].ty, types[0], mut binds) }
+            }
+            slot += 1
+            a = end + 1
+        }
+    } else {
+        next = i
+    }
+    if !header && next < t.items.len() && !t.items[next].nl && (t.is_punct(next, scip_blood.lex.LBRACE) || is_typed_pipe(t, next)) {
+        let end = if t.is_punct(next, scip_blood.lex.LBRACE) { t.after(next) } else { t.items.len() }
+        later.push((next, end, std.num.max(it.params.len(), 1) - 1))
+        next = end
+    }
+    for k in 0..later.len() {
+        let (from, end, param) = later[k]
+        let want = if param < it.params.len() { scip_blood.types.substitute(it.params[param].ty, binds) } else { scip_blood.types.unknown() }
+        let v = read_closure(table, t, from, end, want, mut w)
+        if param < it.params.len() { scip_blood.types.unify(it.params[param].ty, v.ty, mut binds) }
+        if from + 1 > close { next = v.next }
+    }
+    for ty in it.fails { w.raised.push(scip_blood.types.substitute(ty, binds)) }
+    Head { ty: scip_blood.types.substitute(it.ty, binds), next, fallible: it.fails.len() > 0 }
+}
+
+/// The comma or bracket after the argument at `at`. The commas in `|a, b|` and `Pair<A, B>` are its
+/// own.
+priv fn argument_end(t: scip_blood.lex.Tokens, at: u64, close: u64) -> u64 {
+    let end = if t.is_word(at, "move") { at + 1 } else { at }
+    if t.is_punct(end, scip_blood.lex.PIPE) {
+        end += 1
+        while end < close && !t.is_punct(end, scip_blood.lex.PIPE) { end = t.after(end) }
+    }
+    while end < close && !t.is_punct(end, scip_blood.lex.COMMA) {
+        end = if t.is_punct(end, scip_blood.lex.LT) && type_arguments_end(t, end) is .Some(gt) { gt + 1 } else { t.after(end) }
+    }
+    end
+}
+
+/// Marks the label `tok` as a field of the options struct `options`, answering the field's type.
+priv fn option_field(table: scip_blood.names.Table, t: scip_blood.lex.Tokens, tok: u64, options: scip_blood.types.Ty, mut w: Walk) -> scip_blood.types.Ty from {} {
+    if nominal_of(table, options, w) is .Some(on) {
+        if table.field_index(on.decl, t.name(tok)) is .Some(k) {
+            mark(tok, .Decl(scip_blood.names.Ref { decl: on.decl, part: .Field(k) }), mut w)
+            return scip_blood.types.substitute(table.decls[on.decl].item.fields[k].ty, on.binds)
+        }
+    }
+    w.out.missing.push(tok)
+    any()
+}
+
+/// `|a: T| expr` after a call, whose type tells it from an `or`.
+priv fn is_typed_pipe(t: scip_blood.lex.Tokens, i: u64) -> bool {
+    t.is_punct(i, scip_blood.lex.PIPE) && t.is_ident(i + 1) && t.is_punct(i + 2, scip_blood.lex.COLON)
+}
+
+priv fn is_closure(t: scip_blood.lex.Tokens, i: u64) -> bool {
+    t.is_punct(i, scip_blood.lex.PIPE) || t.is_punct(i, scip_blood.lex.OR) || (t.is_punct(i, scip_blood.lex.LBRACE) && closure_head(t, i) is .Some)
+        || (t.is_word(i, "move") && (t.is_punct(i + 1, scip_blood.lex.PIPE) || t.is_punct(i + 1, scip_blood.lex.OR)))
+}
+
+/// The `=>` that ends a block's parameters, for `{ a, b: T => .. }`.
+priv fn closure_head(t: scip_blood.lex.Tokens, open: u64) -> Option<u64> {
+    let i = open + 1
+    while i < t.items.len() {
+        if t.is_punct(i, scip_blood.lex.FAT_ARROW) { return .Some(i) }
+        let plain = t.is_ident(i) || t.is_punct(i, scip_blood.lex.COMMA) || t.is_punct(i, scip_blood.lex.COLON) || t.is_punct(i, scip_blood.lex.LPAREN)
+            || t.is_punct(i, scip_blood.lex.LBRACKET) || t.is_punct(i, scip_blood.lex.DOT) || t.is_punct(i, scip_blood.lex.LT) || t.is_punct(i, scip_blood.lex.GT)
+            || t.is_punct(i, scip_blood.lex.ARROW)
+        if !plain || (i > open + 1 && t.items[i].nl) { return .None }
+        i = t.after(i)
+    }
+    .None
+}
+
+/// A closure at `i`, whose parameters take their types from `want` where none is written. Answers a
+/// function type with the body's result.
+priv fn read_closure(table: scip_blood.names.Table, t: scip_blood.lex.Tokens, at: u64, hi: u64, want: scip_blood.types.Ty, mut w: Walk) -> Val from {} {
+    let i = if t.is_word(at, "move") { at + 1 } else { at }
+    let lo = i + 1
+    let mid = lo
+    let block = t.is_punct(i, scip_blood.lex.LBRACE)
+    let args: Vec<scip_blood.types.Ty> = []
+    let result = if want.head is .Fn && want.args.len() > 0 { want.arg(want.args.len() - 1) } else { any() }
+    if block {
+        mid = closure_head(t, i) ?? {
+            let v = read_group(table, t, i, any(), mut w)
+            return Val { ty: scip_blood.types.Ty { head: .Fn, args: [v.ty.clone()] }, next: v.next }
+        }
+    } else if t.is_punct(i, scip_blood.lex.PIPE) {
+        while mid < hi && !t.is_punct(mid, scip_blood.lex.PIPE) { mid = t.after(mid) }
+    } else {
+        mid = i
+    }
+    let outer = w.visible.len()
+    let arrow = mid
+    let k = lo
+    while k < mid {
+        if (t.is_word(k, "mut") || t.is_word(k, "move") || t.is_word(k, "view")) && t.is_ident(k + 1) { k += 1 }
+        if t.is_punct(k, scip_blood.lex.LPAREN) && block {
+            // `{ (a: T) -> R => ..}`
+            let end = t.items[k].mate ?? break
+            if t.is_punct(end + 1, scip_blood.lex.ARROW) {
+                read_types(table, t, end + 2, mid, mut w)
+                result = table.resolve(scip_blood.types.parse(t, end + 2).ty, w.scope)
+            }
+            mid = end
+            k += 1
+            continue
+        }
+        if !t.is_ident(k) {
+            k += 1
+            continue
+        }
+        let ty = if want.head is .Fn && args.len() + 1 < want.args.len() { want.arg(args.len()) } else { scip_blood.types.unknown() }
+        let next = k + 1
+        if t.is_punct(next, scip_blood.lex.COLON) {
+            let p = scip_blood.types.parse(t, next + 1)
+            read_types(table, t, next + 1, p.next, mut w)
+            ty = table.resolve(p.ty, w.scope)
+            next = p.next
+        }
+        if t.at(k) != "_" { bind_local(k, t.name(k), ty, mut w) }
+        args.push(ty)
+        k = next
+    }
+    let body = if block { arrow + 1 } else { mid + 1 }
+    if !block && t.is_punct(body, scip_blood.lex.ARROW) {
+        let p = scip_blood.types.parse(t, body + 1)
+        read_types(table, t, body + 1, p.next, mut w)
+        result = table.resolve(p.ty, w.scope)
+        body = p.next
+        // The clauses of a closure's type, then its body.
+        while (t.is_word(body, "from") || t.is_word(body, "fails")) && t.is_punct(body + 1, scip_blood.lex.LBRACE) { body = t.after(body + 1) }
+    }
+    let outside = w.result.clone()
+    w.result = result.clone()
+    let v = if block {
+        let close = t.items[i].mate ?? hi
+        Val { ty: read_block(table, t, body, close, result, mut w), next: close + 1 }
+    } else {
+        read_expr(table, t, body, hi, false, result, mut w)
+    }
+    w.result = outside
+    w.visible.truncate(outer)
+    args.push(v.ty.clone())
+    Val { ty: scip_blood.types.Ty { head: .Fn, args }, next: v.next }
+}

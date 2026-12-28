@@ -1,0 +1,410 @@
+/// Every declaration the index can name, from the project, its dependencies and `std`, with the
+/// lookup rules that turn a written name into one of them.
+///
+/// Declarations keep their members, so a field or variant is addressed as a declaration and a
+/// member name, and its symbol is the declaration's symbol plus one descriptor.
+namespace scip_blood.names
+
+pub struct Package {
+    pub name: str
+    pub version: str
+    /// Whether it is outside the project.
+    pub external: bool
+}
+
+/// One source file.
+pub struct Unit {
+    /// Absolute path.
+    pub path: str
+    pub package: u64
+    pub external: bool
+    pub tokens: scip_blood.lex.Tokens
+    pub lines: scip_blood.lex.Lines
+    pub outline: scip_blood.outline.Outline
+    /// The declaration of the first item. The rest follow in order.
+    pub first: u64 = 0
+}
+
+pub fn Unit.read(path: str, text: str, package: u64, external: bool) -> Unit from {} {
+    let tokens = scip_blood.lex.scan(text)
+    let outline = scip_blood.outline.read(tokens)
+    Unit { path: path.clone(), package, external, lines: scip_blood.lex.Lines.of(text), tokens, outline }
+}
+
+/// A declaration or something inside it: member `part` of declaration `decl`, or of its operation
+/// `op`.
+@derive(Copy)
+pub struct Ref {
+    pub decl: u64
+    pub op: Option<u64> = .None
+    pub part: Part = .Whole
+}
+
+@derive(Copy)
+pub enum Part {
+    Whole
+    Param(u64)
+    Generic(u64)
+    Field(u64)
+    Variant(u64)
+    /// A field of a variant.
+    Payload { variant: u64, field: u64 }
+}
+
+/// One declaration with every type in it resolved.
+pub struct Decl {
+    pub unit: Option<u64>
+    pub package: u64
+    pub external: bool
+    /// The full dotted name; empty for an `impl`.
+    pub full: str
+    pub symbol: str
+    pub signature: str
+    pub item: scip_blood.outline.Item
+}
+
+pub struct Table {
+    pub packages: Vec<Package> = []
+    pub units: Vec<Unit> = []
+    pub decls: Vec<Decl> = []
+    /// Full name to declarations. Private names may repeat across packages.
+    pub by_full: Map<str, Vec<u64>> = Map.new()
+    /// Bare prelude name to full name.
+    pub prelude: Map<str, str> = Map.new()
+    /// The namespaces the project's files declare.
+    priv namespaces: Map<str, bool> = Map.new()
+    /// Absolute path to unit.
+    pub unit_at: Map<str, u64> = Map.new()
+    /// The `impl Iter<T> for S` of each type `S`.
+    priv iterators: Map<str, u64> = Map.new()
+    /// How many declarations share a symbol, for the disambiguator of the next one.
+    priv taken: Map<str, u64> = Map.new()
+}
+
+/// Where a name is written: what `Self` and the type parameters mean there.
+pub struct Scope {
+    pub ns: str = ""
+    pub unit: Option<u64> = .None
+    pub package: Option<u64> = .None
+    pub generics: Vec<str> = []
+    pub self_ty: scip_blood.types.Ty = scip_blood.types.unknown()
+    /// Whether to try the enclosing namespaces too. A bundled signature gives a full name and not
+    /// the namespace it was written in, which is one of its prefixes.
+    pub climb: bool = false
+}
+
+/// What a dotted path names, and how many of its segments that took.
+@derive(Copy)
+pub struct Found {
+    pub decl: u64
+    pub used: u64
+}
+
+const BUILTINS: [str; 15] = ["bool", "str", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f16", "f32", "f64", "simd", "text"]
+
+pub fn is_builtin(name: str) -> bool {
+    for b in BUILTINS {
+        if b == name { return true }
+    }
+    false
+}
+
+/// The full name a declaration binds. A dotted name with a capitalised owner is a companion in its
+/// namespace; any other dotted name is already absolute.
+pub fn full_name(ns: str, label: str, kind: scip_blood.outline.ItemKind) -> str {
+    let dotted = !(kind is .Test) && label.contains(".")
+    if ns == "" || (dotted && !scip_blood.symbol.starts_upper(label)) { return label.clone() }
+    "$ns.$label"
+}
+
+/// The declaration's own descriptor.
+priv fn leaf_descriptor(kind: scip_blood.outline.ItemKind, leaf: str) -> str {
+    match kind {
+        .Fn => scip_blood.symbol.method_of(leaf)
+        .Const => scip_blood.symbol.term_of(leaf)
+        .Test => scip_blood.symbol.method_of("test $leaf")
+        .Struct | .Enum | .Refined | .Trait | .Service | .Layer | .Bundle | .Impl => scip_blood.symbol.type_of(leaf)
+    }
+}
+
+pub fn Table.new() -> Table { Table {} }
+
+pub fn Table.add_package(mut t: Table, name: str, version: str, external: bool) -> u64 {
+    for i in 0..t.packages.len() {
+        if t.packages[i].name == name && t.packages[i].version == version { return i }
+    }
+    t.packages.push(Package { name: name.clone(), version: version.clone(), external })
+    t.packages.len() - 1
+}
+
+/// Registers a file and its declarations. Types stay as written until `resolve_types`.
+pub fn Table.add_unit(mut t: Table, move unit: Unit) -> u64 {
+    let at = t.units.len()
+    unit.first = t.decls.len()
+    for item in unit.outline.items {
+        let sig = scip_blood.outline.signature(unit.tokens, item)
+        t.add_decl(.Some(at), unit.package, unit.external, item, sig)
+    }
+    if !unit.external {
+        for ns in unit.outline.namespaces { t.namespaces.insert(ns.path.clone(), true) }
+    }
+    t.unit_at.insert(unit.path.clone(), at)
+    t.units.push(move unit)
+    at
+}
+
+pub fn Table.add_decl(
+    mut t: Table, unit: Option<u64>, package: u64, external: bool, item: scip_blood.outline.Item, signature: str,
+) {
+    let prefix = scip_blood.symbol.prefix(t.packages[package].name, t.packages[package].version)
+    let at = t.decls.len()
+    let full = if item.kind is .Impl { "" } else { full_name(item.ns, item.label, item.kind) }
+    let symbol = if item.kind is .Impl {
+        // As rust-analyzer writes it: `ns/impl#[Type][Trait]`, so operations nest under both.
+        let ns = if item.ns == "" { prefix.clone() } else { scip_blood.symbol.namespace_path(prefix, item.ns) }
+        let target = scip_blood.symbol.type_param_of(scip_blood.types.show(item.target))
+        let of = if item.implements.len() > 0 { scip_blood.types.show(item.implements[0]) } else { "" }
+        "${ns}impl#$target${scip_blood.symbol.type_param_of(of)}"
+    } else if item.kind is .Test {
+        let ns = if item.ns == "" { prefix.clone() } else { scip_blood.symbol.namespace_path(prefix, item.ns) }
+        "$ns${leaf_descriptor(item.kind, item.label)}"
+    } else {
+        let segments = full.split(".")
+        let n = segments.len()
+        let owners = scip_blood.symbol.owners(segments.view_of()[0..n - 1])
+        "$prefix$owners${leaf_descriptor(item.kind, segments[n - 1])}"
+    }
+    let repeats = t.taken.get(symbol) ?? 0
+    t.taken.insert(symbol.clone(), repeats + 1)
+    if repeats > 0 { symbol = scip_blood.symbol.repeated(symbol, repeats) }
+    if item.kind != .Impl && item.kind != .Test {
+        let rows: Vec<u64> = if t.by_full.get_view(full) is .Some(have) { have.to_owned() } else { [] }
+        rows.push(at)
+        t.by_full.insert(full.clone(), rows)
+        if item.prelude && !item.private {
+            let segments = full.split(".")
+            t.prelude.insert(segments[segments.len() - 1].clone(), full.clone())
+        }
+    }
+    t.decls.push(Decl { unit, package, external, full, symbol, signature: signature.clone(), item: item.clone() })
+}
+
+/// The declaration named exactly `full` that `scope` may use: its own file's first, then its
+/// package's, then a public one.
+pub fn Table.exact(t: Table, full: str, scope: Scope) -> Option<u64> {
+    let rows = t.by_full.get_view(full) ?? return .None
+    let best: Option<u64> = .None
+    let score: u64 = 0
+    for row in rows {
+        let d = t.decls[row]
+        let same_file = d.unit is .Some && d.unit == scope.unit
+        let same_package = scope.package is .Some(p) && p == d.package
+        let s: u64 = if same_file { 3 } else if same_package { 2 } else if !d.item.private { 1 } else { 0 }
+        if s > score {
+            score = s
+            best = .Some(row)
+        }
+    }
+    best
+}
+
+/// The declaration the longest leading part of `segments` names, trying the namespace the name is
+/// written in, then the name as absolute, then the prelude.
+pub fn Table.find(t: Table, segments: [str], scope: Scope) -> Option<Found> {
+    let n = segments.len()
+    while n > 0 {
+        let name = join_path(segments[0..n])
+        let ns = scope.ns.clone()
+        while ns != "" {
+            if t.exact("$ns.$name", scope) is .Some(decl) { return .Some(Found { decl, used: n }) }
+            ns = if scope.climb { parent(ns) } else { "" }
+        }
+        if t.exact(name, scope) is .Some(decl) { return .Some(Found { decl, used: n }) }
+        if t.prelude.get_view(segments[0]) is .Some(head) {
+            let full: str = if n == 1 { head.to_owned() } else { "$head.${join_path(segments[1..n])}" }
+            if t.exact(full, scope) is .Some(decl) { return .Some(Found { decl, used: n }) }
+        }
+        n -= 1
+    }
+    .None
+}
+
+/// `path` without its last segment.
+pub fn parent(path: str) -> str from {} {
+    let segments = path.split(".")
+    join_path(segments.view_of()[0..segments.len() - 1])
+}
+
+pub fn join_path(segments: [str]) -> str {
+    let out = ""
+    for i in 0..segments.len() {
+        if i > 0 { out.push(".") }
+        out.push(segments[i])
+    }
+    out.clone()
+}
+
+/// `ty` with its names made full and its type parameters marked.
+pub fn Table.resolve(t: Table, ty: scip_blood.types.Ty, scope: Scope) -> scip_blood.types.Ty from {} {
+    let args: Vec<scip_blood.types.Ty> = Vec.with_capacity(ty.args.len())
+    for a in ty.args { args.push(t.resolve(a, scope)) }
+    let name: str = match ty.head {
+        .Name(n) => n.clone()
+        _ => return scip_blood.types.Ty { head: ty.head.clone(), args }
+    }
+    if name == "Self" { return scope.self_ty.clone() }
+    if is_builtin(name) || is_number(name) { return scip_blood.types.Ty { head: .Name(name), args } }
+    for g in scope.generics {
+        if g == name { return scip_blood.types.Ty { head: .Param(name) } }
+    }
+    let segments = name.split(".")
+    let found = t.find(segments.view_of(), scope) ?? return scip_blood.types.unknown()
+    // `E.Variant` in a type position is still an `E`.
+    if found.used < segments.len() && !(t.decls[found.decl].item.kind is .Enum) { return scip_blood.types.unknown() }
+    scip_blood.types.Ty { head: .Name(t.decls[found.decl].full.clone()), args }
+}
+
+priv fn is_number(name: str) -> bool { name.len() > 0 && name.byte(0) >= '0' && name.byte(0) <= '9' }
+
+/// The scope inside declaration `d`: its namespace, its type parameters and its `Self`.
+pub fn Table.scope_of(t: Table, d: Decl) -> Scope from {} {
+    let scope = Scope { ns: d.item.ns.clone(), unit: d.unit, package: .Some(d.package), climb: d.unit is .None }
+    for g in d.item.generics { scope.generics.push(g.name.clone()) }
+    if d.item.kind is .Impl {
+        scope.self_ty = t.resolve(d.item.target, scope)
+    } else if d.item.kind is .Fn | .Const {
+        // A companion's `Self` is its owner.
+        let segments = d.full.split(".")
+        if segments.len() > 1 && scip_blood.symbol.starts_upper(segments[segments.len() - 2]) {
+            scope.self_ty = scip_blood.types.named(join_path(segments.view_of()[0..segments.len() - 1]))
+        }
+    } else {
+        // Inside a trait, `Self` is whatever the receiver turns out to be.
+        scope.self_ty = if d.item.kind is .Trait { scip_blood.types.Ty { head: .Param("Self") } } else { t.type_of_decl(d) }
+    }
+    scope
+}
+
+/// The type a nominal declaration declares, applied to its own parameters.
+pub fn Table.type_of_decl(t: Table, d: Decl) -> scip_blood.types.Ty from {} {
+    let args: Vec<scip_blood.types.Ty> = []
+    for g in d.item.generics { args.push(scip_blood.types.Ty { head: .Param(g.name.clone()) }) }
+    scip_blood.types.Ty { head: .Name(d.full.clone()), args }
+}
+
+/// Resolves the types in every declaration from `from` on. Call it once all their names are in.
+pub fn Table.resolve_types(mut t: Table, from: u64) {
+    for i in from..t.decls.len() {
+        let scope = t.scope_of(t.decls[i])
+        let item = t.resolve_item(t.decls[i].item, scope)
+        if item.kind is .Impl && item.implements[0].name() is .Some(of) && item.target.name() is .Some(name) {
+            if of == "std.Iter" { t.iterators.insert(name, i) }
+        }
+        t.decls[i].item = item
+    }
+}
+
+/// What a `for` over `ty`, whose declaration is `name`, yields.
+pub fn Table.yielded(t: Table, name: str, ty: scip_blood.types.Ty) -> scip_blood.types.Ty from {} {
+    let row = t.iterators.get_view(name) ?? return scip_blood.types.unknown()
+    let item = t.decls[row].item
+    let binds = scip_blood.types.Binds {}
+    scip_blood.types.unify(item.target, ty, mut binds)
+    scip_blood.types.substitute(item.implements[0].arg(0), binds)
+}
+
+priv fn Table.resolve_fields(t: Table, fields: Vec<scip_blood.outline.Field>, scope: Scope) -> Vec<scip_blood.outline.Field> from {} {
+    let out: Vec<scip_blood.outline.Field> = Vec.with_capacity(fields.len())
+    for f in fields {
+        let next = f.clone()
+        next.ty = t.resolve(f.ty, scope)
+        out.push(next)
+    }
+    out
+}
+
+priv fn Table.resolve_item(t: Table, item: scip_blood.outline.Item, scope: Scope) -> scip_blood.outline.Item from {} {
+    let out = item.clone()
+    out.ty = t.resolve(item.ty, scope)
+    if item.kind is .Impl { out.target = scope.self_ty.clone() }
+    for i in 0..item.implements.len() { out.implements[i] = t.resolve(item.implements[i], scope) }
+    for i in 0..item.generics.len() {
+        for k in 0..item.generics[i].bounds.len() { out.generics[i].bounds[k] = t.resolve(item.generics[i].bounds[k], scope) }
+    }
+    for i in 0..item.fails.len() { out.fails[i] = t.resolve(item.fails[i], scope) }
+    for i in 0..item.params.len() { out.params[i].ty = t.resolve(item.params[i].ty, scope) }
+    out.fields = t.resolve_fields(item.fields, scope)
+    for i in 0..item.variants.len() { out.variants[i].fields = t.resolve_fields(item.variants[i].fields, scope) }
+    for i in 0..item.ops.len() {
+        let inner = scope.clone()
+        for g in item.ops[i].generics { inner.generics.push(g.name.clone()) }
+        out.ops[i] = t.resolve_item(item.ops[i], inner)
+    }
+    out
+}
+
+/// The declaration a resolved type names.
+pub fn Table.decl_of(t: Table, ty: scip_blood.types.Ty, scope: Scope) -> Option<u64> {
+    match ty.head {
+        .Name(n) => t.exact(n, scope)
+        _ => .None
+    }
+}
+
+pub fn Table.field_index(t: Table, decl: u64, name: str) -> Option<u64> {
+    let fields = t.decls[decl].item.fields.view_of()
+    for i in 0..fields.len() {
+        if fields[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Table.variant_index(t: Table, decl: u64, name: str) -> Option<u64> {
+    let variants = t.decls[decl].item.variants.view_of()
+    for i in 0..variants.len() {
+        if variants[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Table.op_index(t: Table, decl: u64, name: str) -> Option<u64> {
+    let ops = t.decls[decl].item.ops.view_of()
+    for i in 0..ops.len() {
+        if ops[i].label == name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Table.is_external(t: Table, package: u64) -> bool { t.packages[package].external }
+
+pub fn Table.declares_namespace(t: Table, path: str) -> bool { t.namespaces.contains(path) }
+
+pub fn Table.namespace_symbol(t: Table, path: str, package: u64) -> str {
+    scip_blood.symbol.namespace_path(scip_blood.symbol.prefix(t.packages[package].name, t.packages[package].version), path)
+}
+
+/// The declaration or operation `r` is in.
+pub fn Table.item_of(t: Table, r: Ref) -> view scip_blood.outline.Item from { t } {
+    match r.op {
+        .Some(op) => t.decls[r.decl].item.ops[op]
+        .None => t.decls[r.decl].item
+    }
+}
+
+pub fn Table.symbol_of(t: Table, r: Ref) -> str from {} {
+    let item = t.item_of(r)
+    let base = t.decls[r.decl].symbol.clone()
+    if r.op is .Some { base.push(leaf_descriptor(item.kind, item.label)) }
+    match r.part {
+        .Whole => ()
+        .Param(i) => base.push(scip_blood.symbol.param_of(item.params[i].name))
+        .Generic(i) => base.push(scip_blood.symbol.type_param_of(item.generics[i].name))
+        .Field(i) => base.push(scip_blood.symbol.term_of(item.fields[i].name))
+        .Variant(i) => base.push(scip_blood.symbol.type_of(item.variants[i].name))
+        .Payload { variant, field } => {
+            base.push(scip_blood.symbol.type_of(item.variants[variant].name))
+            base.push(scip_blood.symbol.term_of(item.variants[variant].fields[field].name))
+        }
+    }
+    base
+}

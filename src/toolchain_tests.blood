@@ -1,0 +1,31 @@
+namespace scip_blood.toolchain
+
+test "bundled signatures bind the name the compiler reports" {
+    let table = scip_blood.names.Table.new()
+    let package = table.add_package("std", "1", true)
+    let map = read_map(r#"{"sigs":[
+        {"name":"std.a.LIMIT","file":"a","kind":"const","sig":"pub const LIMIT: u64","doc":"Most."},
+        {"name":"std.a.Row.get","file":"a","kind":"fn","sig":"pub fn std.a.Row.get(r: Row) -> Option<u64>"},
+        {"name":"std.a.Row","file":"a","kind":"struct","sig":"pub struct Row"},
+        {"name":"std.a.Iter_for_Row","file":"a","kind":"impl","sig":"impl std.Iter<u64> for Row"},
+        {"name":"std.A.go","file":"b","kind":"fn","sig":"pub fn std.A.go(r: Row)"}]}"#)?
+    assert map.shown == ["std.a.Row", "std.A.go"]
+    add(map, r#"{"items":[
+        {"name":"std.a.Row","file":"a","text":"namespace std.a;\npub struct Row { n: u64 }"},
+        {"name":"std.Option","file":"c","text":"namespace std;\n@prelude\npub enum std.Option<T> { None, Some { value: T } }"},
+        {"name":"std.Iter","file":"c","text":"namespace std;\npub trait std.Iter<T> { fn next(mut s: Self) -> Option<T> from {}; }"},
+        {"name":"std.A.go","file":"b","text":"namespace std.a;\npub fn std.A.go(r: Row) {}"}]}"#, package, mut table)?
+    table.resolve_types(0)
+    let scope = scip_blood.names.Scope {}
+    let limit = table.decls[table.exact("std.a.LIMIT", scope) ?? 0]
+    assert limit.symbol == "scip-blood blood std 1 std/a/LIMIT."
+    assert limit.item.doc == "Most."
+    let get = table.decls[table.exact("std.a.Row.get", scope) ?? 0]
+    assert get.symbol == "scip-blood blood std 1 std/a/Row#get()."
+    assert scip_blood.types.show(get.item.ty) == "std.Option<u64>"
+    assert scip_blood.types.show(get.item.params[0].ty) == "std.a.Row"
+    // `std.A.go` is in a file of `std.a`, which its name does not say.
+    let go = table.decls[table.exact("std.A.go", scope) ?? 0]
+    assert scip_blood.types.show(go.item.params[0].ty) == "std.a.Row"
+    assert scip_blood.types.show(table.yielded("std.a.Row", scip_blood.types.named("std.a.Row"))) == "u64"
+}

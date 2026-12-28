@@ -1,0 +1,64 @@
+/// SCIP symbol strings: `scip-blood blood <package> <version> <descriptors>`.
+///
+/// A Blood path becomes one descriptor per segment. `shop.cart.Line.total` is
+/// `shop/cart/Line#total().`: lowercase owners are namespaces and capitalised ones are types, which
+/// is Blood's own naming rule, so an item gets the same symbol wherever it is declared.
+namespace scip_blood.symbol
+
+pub const SCHEME: str = "scip-blood"
+pub const MANAGER: str = "blood"
+
+/// `name` as an escaped identifier: plain when it can be, backquoted otherwise.
+pub fn escape(name: str) -> str from {} {
+    let plain = name.len() > 0
+    for b in std.bytes.of_str(name) {
+        if !(scip_blood.lex.is_ident_byte(b) || b == '+' || b == '-' || b == '$') { plain = false }
+    }
+    if plain { return name.clone() }
+    let quoted = name.replace("`", "``")
+    "`$quoted`"
+}
+
+/// A package field: spaces double, and an empty one is `.`.
+priv fn package_part(text: str) -> str from {} {
+    if text.len() == 0 { return "." }
+    text.replace(" ", "  ")
+}
+
+/// Everything ahead of the descriptors, trailing space included.
+pub fn prefix(package: str, version: str) -> str {
+    "$SCHEME $MANAGER ${package_part(package)} ${package_part(version)} "
+}
+
+pub fn namespace_of(name: str) -> str { "${escape(name)}/" }
+pub fn type_of(name: str) -> str { "${escape(name)}#" }
+pub fn term_of(name: str) -> str { "${escape(name)}." }
+pub fn method_of(name: str) -> str { "${escape(name)}()." }
+pub fn param_of(name: str) -> str { "(${escape(name)})" }
+pub fn type_param_of(name: str) -> str { "[${escape(name)}]" }
+
+/// `symbol` for its declaration number `n` after the first. Two private declarations in different
+/// files, or two tests, may have one name.
+pub fn repeated(symbol: str, n: u64) -> str {
+    if symbol.ends_with("().") { return "${symbol[0..symbol.len() - 2]}+$n)." }
+    let last = symbol[symbol.len() - 1..symbol.len()]
+    let name = symbol[0..symbol.len() - 1]
+    // Only methods have a disambiguator, so the rest count in their name.
+    if name.ends_with("`") { "${name[0..name.len() - 1]}+$n`$last" } else { "$name+$n$last" }
+}
+
+/// The descriptors of the segments that own a declaration.
+pub fn owners(segments: [str]) -> str {
+    let out = ""
+    for s in segments { out.push(if starts_upper(s) { type_of(s) } else { namespace_of(s) }) }
+    out.clone()
+}
+
+pub fn starts_upper(s: str) -> bool { s.len() > 0 && s.byte(0) >= 'A' && s.byte(0) <= 'Z' }
+
+/// The namespace symbol of the dotted `path`.
+pub fn namespace_path(prefix: str, path: str) -> str {
+    let out = prefix.clone()
+    for s in path.split(".") { out.push(namespace_of(s)) }
+    out.clone()
+}

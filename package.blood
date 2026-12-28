@@ -1,0 +1,11 @@
+/// `scip-blood`: a SCIP code-intelligence indexer for Blood, written in Blood.
+///
+/// `caps` is the whole authority: read the project, run `blood`, write the index.
+Package {
+    name: "scip_blood"
+    version: "0.1.0"
+    src: "src"
+    entry: "scip_blood.main"
+    deps: [Dep { name: "proto", source: .Blood, caps: [] }]
+    caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
+}

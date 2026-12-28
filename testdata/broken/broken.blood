@@ -1,0 +1,4 @@
+namespace broken
+
+/// `nowhere` is not declared, so the compiler does not load this project.
+pub fn go() { nowhere.at_all() }

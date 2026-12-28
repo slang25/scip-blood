@@ -1,0 +1,26 @@
+namespace shop
+
+fn describe(s: shop.cart.Status) -> str {
+    match s {
+        .Open => "open"
+        .Paid { at } => "paid at $at"
+        shop.cart.Status.Held(n) => "held ${n + 1}"
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, shop.cart.Greeter } fails { std.sys.IoError } {
+    let line = shop.cart.Line.new("apple")
+    let lines: Vec<shop.cart.Line> = []
+    lines.push(line.clone())
+    let sum = shop.cart.add(line.qty, line.total(5))
+    let sum = sum + line.price()
+    let st: shop.cart.Status = .Paid { at: sum }
+    let big = lines.filter { l => l.qty > 1 }
+    let n = shop.cart.checked(sum) catch { shop.cart.TooMany { n } => n }
+    std.sys.Stdio.write_out("${describe(st)} $n ${big.len()} ${lines[0].sku}\n")?
+    std.sys.Stdio.write_out(shop.cart.Greeter.greet("bob"))?
+}
+
+test "add adds" {
+    assert shop.cart.add(1, 2) == 3
+}
